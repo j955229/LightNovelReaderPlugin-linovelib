@@ -147,8 +147,11 @@ class LinovelibWebDataSource internal constructor(
         timeout = LinovelibDataSourceConfiguration.cacheTimeoutMillis
     )
     override val id: Int = LINOVELIB_SOURCE_ID
-    override val offLine: Boolean get() = httpClient.isOffLineFlow.value
-    override val isOffLineFlow: StateFlow<Boolean> get() = httpClient.isOffLineFlow
+    // 阅读器按 ID 分别缓存首页和详情入口，重新启用后两者可能来自不同实例。
+    @Volatile internal var reenabledSource: (() -> WebBookDataSource?)? = null
+    private val currentSource get() = reenabledSource?.invoke()?.takeIf { it !== this && it.id == id }
+    override val offLine: Boolean get() = currentSource?.offLine ?: httpClient.isOffLineFlow.value
+    override val isOffLineFlow: StateFlow<Boolean> get() = currentSource?.isOffLineFlow ?: httpClient.isOffLineFlow
     private val linovelibSearchProvider = LinovelibSearchProvider(
         searchHtmlLoader ?: httpClient::loadSearchPage,
         parser,
@@ -158,9 +161,6 @@ class LinovelibWebDataSource internal constructor(
         host = host,
         onPartialPageError = notifyUser
     )
-    // 阅读器按 ID 分别缓存首页和详情入口，重新启用后两者可能来自不同实例。
-    @Volatile internal var reenabledSource: (() -> WebBookDataSource?)? = null
-    private val currentSource get() = reenabledSource?.invoke()?.takeIf { it.id == id }
     override val searchProvider: SearchProvider
         get() = currentSource?.searchProvider ?: linovelibSearchProvider
     private val linovelibExplorePageProvider = LinovelibExplorePageProvider(
@@ -195,32 +195,40 @@ class LinovelibWebDataSource internal constructor(
         }
     }
 
-    override suspend fun isOffLine(): Boolean = httpClient.checkOffline()
-
-    override suspend fun getBookInformation(id: String): BookInformation = withContext(Dispatchers.IO) {
-        runCatching {
-            currentSource?.let { return@runCatching it.getBookInformation(id) }
-            val redirected = metadata.takeSearchRedirect(id)
-            if (redirected != null) {
-                diagnostics.info("BOOK_DETAIL_REUSE", mapOf("source" to "search-redirect", "bookId" to id))
-            }
-            (redirected ?: details.fetch(id))?.toMutableBookInformation()
-        }.onFailure { error ->
-            error.rethrowIfCancellation()
-            diagnostics.error("BOOK_ERROR", error, mapOf("bookId" to id))
-        }.getOrNull()?.takeUnless(BookInformation::isEmpty)
-            ?: BookInformation.empty(id)
+    override suspend fun isOffLine(): Boolean {
+        currentSource?.let { return it.isOffLine() }
+        return httpClient.checkOffline()
     }
 
-    override suspend fun getBookVolumes(id: String): BookVolumes = withContext(Dispatchers.IO) {
-        runCatching {
-            parser.parseCatalog(id, loadHtml(LinovelibUrls.catalog(host, id)))
-                .also(metadata::rememberCatalog)
-                .toBookVolumes()
-        }.getOrElse { error ->
-            error.rethrowIfCancellation()
-            diagnostics.error("CATALOG_ERROR", error, mapOf("bookId" to id))
-            BookVolumes.empty(id)
+    override suspend fun getBookInformation(id: String): BookInformation {
+        currentSource?.let { return it.getBookInformation(id) }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val redirected = metadata.takeSearchRedirect(id)
+                if (redirected != null) {
+                    diagnostics.info("BOOK_DETAIL_REUSE", mapOf("source" to "search-redirect", "bookId" to id))
+                }
+                (redirected ?: details.fetch(id))?.toMutableBookInformation()
+            }.onFailure { error ->
+                error.rethrowIfCancellation()
+                diagnostics.error("BOOK_ERROR", error, mapOf("bookId" to id))
+            }.getOrNull()?.takeUnless(BookInformation::isEmpty)
+                ?: BookInformation.empty(id)
+        }
+    }
+
+    override suspend fun getBookVolumes(id: String): BookVolumes {
+        currentSource?.let { return it.getBookVolumes(id) }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                parser.parseCatalog(id, loadHtml(LinovelibUrls.catalog(host, id)))
+                    .also(metadata::rememberCatalog)
+                    .toBookVolumes()
+            }.getOrElse { error ->
+                error.rethrowIfCancellation()
+                diagnostics.error("CATALOG_ERROR", error, mapOf("bookId" to id))
+                BookVolumes.empty(id)
+            }
         }
     }
 
@@ -228,6 +236,7 @@ class LinovelibWebDataSource internal constructor(
         chapterId: String,
         bookId: String
     ): ChapterContent {
+        currentSource?.let { return it.getChapterContent(chapterId, bookId) }
         val websiteChapterId = LinovelibChapterIds.forWebsite(chapterId)
         if (bookId.isBlank() || websiteChapterId.isBlank()) {
             currentCoroutineContext().ensureActive()
@@ -267,24 +276,29 @@ class LinovelibWebDataSource internal constructor(
         volume: Volume,
         volumeChapterContentMap: MutableMap<String, ChapterContent>,
         context: Context
-    ): Uri? = withContext(Dispatchers.IO) {
-        val firstChapter = volume.chapters.firstOrNull() ?: return@withContext null
-        val coverUrl = metadata.volumeCover(bookId, firstChapter.id) ?: return@withContext null
-        val startedAt = System.nanoTime()
-        val cover = runCatching {
-            imageStore.localize(listOf(ParsedContentBlock.Image(coverUrl)), failOnTemporaryFailure = false)
-        }.onFailure(Throwable::rethrowIfCancellation).getOrNull()?.firstOrNull()
-            ?: return@withContext null
-        diagnostics.info(
-            "VOLUME_COVER",
-            linkedMapOf(
-                "bookId" to bookId,
-                "firstChapterId" to firstChapter.id,
-                "url" to coverUrl,
-                "elapsedMs" to elapsedMilliseconds(startedAt)
+    ): Uri? {
+        currentSource?.let {
+            return it.getCoverUriInVolume(bookId, volume, volumeChapterContentMap, context)
+        }
+        return withContext(Dispatchers.IO) {
+            val firstChapter = volume.chapters.firstOrNull() ?: return@withContext null
+            val coverUrl = metadata.volumeCover(bookId, firstChapter.id) ?: return@withContext null
+            val startedAt = System.nanoTime()
+            val cover = runCatching {
+                imageStore.localize(listOf(ParsedContentBlock.Image(coverUrl)), failOnTemporaryFailure = false)
+            }.onFailure(Throwable::rethrowIfCancellation).getOrNull()?.firstOrNull()
+                ?: return@withContext null
+            diagnostics.info(
+                "VOLUME_COVER",
+                linkedMapOf(
+                    "bookId" to bookId,
+                    "firstChapterId" to firstChapter.id,
+                    "url" to coverUrl,
+                    "elapsedMs" to elapsedMilliseconds(startedAt)
+                )
             )
-        )
-        Uri.parse((cover as ParsedContentBlock.Image).url)
+            Uri.parse((cover as ParsedContentBlock.Image).url)
+        }
     }
 
     internal fun openRelatedPage(tag: String, navController: Any?) {

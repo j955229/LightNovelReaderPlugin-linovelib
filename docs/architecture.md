@@ -85,7 +85,7 @@ Map getter 的成本是 O(已登记定义数)，只创建轻量对象，不启�
 
 [LinovelibSearchWindow](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchWindow.kt) 在主线程弱引用前台 Activity。切到后台后等恢复再弹窗，旋转屏幕或配置变更导致窗口重建时通过三态 `CaptchaDialogOutcome` 沿用原图并保留已输入的草稿文本与光标选区（不触发显式取消）。刚启用插件且尚未收到生命周期通知时，Android 10 及以上可查找有焦点的阅读器窗口，换图时复用该窗口。找不到窗口时提示用户切到桌面再回来。停用插件会结束等待、关闭弹窗，并通过 `onUnloadListener` 清理阅读验证取消归属与段落排序提示归属表。
 
-官方阅读器 1.2.4 按书源 ID 分别缓存首页和详情入口。停用再启用后，搜索和新发出的详情请求都由同 ID 的当前实例处理，原有首页“更多”、已缓存的详情和卷封面保留原来的数据。点击作者或标签时，旧入口有链接就直接打开，缺少链接时交给当前实例登记。展开页同时读取两边的书单。两边都没有链接时按关键词搜索，数字作者名也按文字处理。首次覆盖升级后建议重开阅读器。
+官方阅读器 1.2.4 按书源 ID 分别缓存首页和详情入口。停用再启用后，旧实例对同 ID 且非自身的最新活跃实例委托全部 `WebBookDataSource` 入口（`offLine`、`isOffLineFlow`、`isOffLine`、`getBookInformation`、`getBookVolumes`、`getChapterContent`、`getCoverUriInVolume`、`searchProvider` 及 `explorePageProvider` 展开页映射），不再回退到旧实例的过期元数据或卷封面，并原样传播委托产生的异常与取消。点击作者或标签时，旧入口有链接就直接打开，缺少链接时交给当前实例登记；两边都没有链接时按关键词搜索，数字作者名也按文字处理。首次覆盖升级后建议重开阅读器。
 
 验证页本身也可能下发 `jieqiSearchVerified_article`。只有提交后拿到可识别的结果页或书籍跳转，才在内存里复用这枚 Cookie。每次请求前检查原站给出的有效期。原站重新下发时更新期限，未指定期限的 Cookie 随本次插件会话结束而失效。换词和翻页本身不续期。站点撤销或要求重验时立即丢弃旧值，取图和提交只用本轮收到的 Cookie。临时 Cookie 与普通页面及章节分开。验证码、图片和验证凭据均不写入文件。
 

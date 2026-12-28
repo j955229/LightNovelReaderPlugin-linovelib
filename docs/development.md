@@ -85,7 +85,7 @@ python3 scripts/run-host-tests.py --serial emulator-5556 --no-build
 - 分页由 `LinovelibExplorePageProviderHostTest`、`LinovelibPaginationSessionHostTest`、`LinovelibRelatedSearchHostTest`、`LinovelibSearchPaginationHostTest` 和 `LinovelibSearchLoopHostTest` 覆盖。多页普通搜索需要像宿主一样读取末张书卡 ID，可用 `readAllSearchPages()` 模拟。展开书单应在收到本页书卡后调用 `loadMore()`。
 - `LinovelibListPageTest` 覆盖列表解析与分页信息。`LinovelibListPageHostTest` 验证搜索和展开页对列表结果的处理，`LinovelibMetadataFlowHostTest` 覆盖栏目投影。
 - `LinovelibSearchVerificationTest` 使用本地 HTTP 服务和可控时钟，覆盖手动提交、换图、重验、并发、跳转、过期和 Cookie 隔离。`LinovelibSearchResponseHostTest` 检查取消、部分结果和错误日志。
-- `LinovelibSearchWindowTest` 覆盖前后台切换、刚启用时的窗口复用、取消和停用。`LinovelibHostDataSourceHostTest` 检查重新启用后只切换同 ID 的搜索入口，已有书单和详情仍可使用。
+- `LinovelibSearchWindowTest` 覆盖前后台切换、刚启用时的窗口复用、取消和停用。`LinovelibHostDataSourceHostTest` 与 `LinovelibVolumeCoverHostTest` 覆盖同 ID 热重启用后的全入口委托（含链式重启用、异 ID 隔离、离线状态与检查委托、阅读验证转发、目录与卷封面无旧缓存回退、异常与取消原样传播）以及空 `bookId`/`chapterId` 的快速空返回保护。
 - 发起搜索后立即按 Home，等原站图片返回再切回阅读器。确认自动弹窗，旋转屏幕后仍可验证且没有重新取图。取消后再切一次，确认不会重新弹窗。保持阅读器进程不变，在设置里停用并启用插件，检查已加载的首页“更多”、搜索验证和关键词搜索。分别在停用前和重新启用后首次打开详情，检查两种顺序下的作者书单。
 - 原站联测时，用同签名插件覆盖安装，启用后彻底重开阅读器。搜索第一个关键词并手动验证，确认不用再次点击搜索即可出结果。换一个关键词检查实际分页和免验证，避开相同关键词的 30 秒结果缓存。到期后再次搜索，确认可以重验或取消。只记录页面类型和结果数量，不记录验证码、验证图片地址或 Cookie。
 - `LinovelibRequestCoordinatorTest` 验证共享额度、冷却、取消和队列顺序。`LinovelibHttpClientRequestTest`、`LinovelibSearchVerificationTest` 和 `LinovelibChapterHttpTest` 用本地 HTTP 服务验证不同入口和重试共用额度。另见 `LinovelibHttpClientTest`、`LinovelibChapterRedirectTest`。

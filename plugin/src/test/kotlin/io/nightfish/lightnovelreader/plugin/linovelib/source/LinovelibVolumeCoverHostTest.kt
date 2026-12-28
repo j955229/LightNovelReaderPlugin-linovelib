@@ -155,6 +155,63 @@ class LinovelibVolumeCoverHostTest {
         Unit
     }
 
+    @Test
+    fun reenabledSourceDelegatesCatalogAndVolumeCoversWithoutResurrectingOldCovers() = runBlocking {
+        val directory = temporaryDirectory()
+        try {
+            val context = context(directory)
+            val cachedCover = cacheCover(directory, coverIds.first())
+            val oldRequests = mutableListOf<String>()
+            val oldSource = source(context) { url ->
+                oldRequests += url
+                html
+            }
+            val oldWrapped = LinovelibHostDataSource.wrap(oldSource, oldSource::openRelatedPage)
+
+            val oldVolumes = oldWrapped.getBookVolumes("5209").volumes
+            assertEquals(4, oldVolumes.size)
+            assertEquals(
+                cachedCover.toURI().toString(),
+                oldWrapped.getCoverUriInVolume("5209", oldVolumes.first(), mutableMapOf(), context)?.toString()
+            )
+            assertEquals(listOf("https://www.bilinovel.net/novel/5209/catalog"), oldRequests)
+
+            var newHtml = html
+            val newRequests = mutableListOf<String>()
+            val newSource = source(context) { url ->
+                newRequests += url
+                newHtml
+            }
+            val newWrapped = LinovelibHostDataSource.wrap(newSource, newSource::openRelatedPage)
+            oldSource.reenabledSource = { newWrapped }
+
+            // 新实例尚未拉取目录时返回 null，不能回退复活旧实例的卷封面映射。
+            assertNull(oldWrapped.getCoverUriInVolume("5209", oldVolumes.first(), mutableMapOf(), context))
+
+            val newVolumes = oldWrapped.getBookVolumes("5209").volumes
+            assertEquals(4, newVolumes.size)
+            assertEquals(1, oldRequests.size)
+            assertEquals(listOf("https://www.bilinovel.net/novel/5209/catalog"), newRequests)
+            assertEquals(
+                cachedCover.toURI().toString(),
+                oldWrapped.getCoverUriInVolume("5209", newVolumes.first(), mutableMapOf(), context)?.toString()
+            )
+
+            // 新实例刷新为无卷封面目录后仍返回 null，同样不能回退到旧实例。
+            newHtml = Jsoup.parse(html).apply { select(".volume-cover").remove() }.outerHtml()
+            val refreshed = oldWrapped.getBookVolumes("5209").volumes
+            assertEquals(4, refreshed.size)
+            refreshed.forEach { volume ->
+                assertNull(oldWrapped.getCoverUriInVolume("5209", volume, mutableMapOf(), context))
+            }
+            assertEquals(1, oldRequests.size)
+            assertEquals(2, newRequests.size)
+        } finally {
+            directory.deleteRecursively()
+        }
+        Unit
+    }
+
     private fun cacheCover(directory: File, coverId: String): File {
         val coverUrl = "https://img3.readpai.com/cover/5209/$coverId.jpg"
         val cacheKey = MessageDigest.getInstance("SHA-256")
