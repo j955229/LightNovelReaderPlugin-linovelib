@@ -4,6 +4,7 @@ import io.nightfish.lightnovelreader.api.explore.ExploreBooksRow
 import io.nightfish.lightnovelreader.api.web.explore.ExplorePageProvider
 import io.nightfish.lightnovelreader.api.web.explore.filter.SingleChoiceFilter
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -42,7 +44,7 @@ class LinovelibExplorePageProviderHostTest {
         assertSame(first, firstMap.getValue(LinovelibExplorePageProvider.WENKU_PAGE_ID))
         assertNotSame(firstMap, secondMap)
         assertNotSame(first, second)
-        assertEquals(7, second.filters.size)
+        assertEquals(9, second.filters.size)
         first.filters.zip(second.filters).forEach { (a, b) -> assertNotSame(a, b) }
         val secondRegion = second.filters.first() as SingleChoiceFilter
         assertEquals("不限", secondRegion.value)
@@ -85,15 +87,15 @@ class LinovelibExplorePageProviderHostTest {
             metadata = metadata,
             loadHomepageRows = { error("Unexpected homepage load") }
         )
-        val id = provider.registerRelatedPage("科幻")
+        val id = provider.registerRelatedPage("原创标签")
         val fallbackMap = provider.exploreExpandedPageDataSourceMap
         val fallback = fallbackMap.getValue(id)
         fun learnTarget(path: String) {
             parser.parseBookInformation("100", """
                 <h1 class="book-title">Book</h1>
-                <span class="tag-small-group"><em class="tag-small red"><a href="$path">科幻</a></em></span>
+                <span class="tag-small-group"><em class="tag-small red"><a href="$path">原创标签</a></em></span>
             """).also(metadata::rememberBook)
-            assertEquals(id, provider.registerRelatedPage("科幻"))
+            assertEquals(id, provider.registerRelatedPage("原创标签"))
         }
         learnTarget("/wenku/lastupdate_56_0_0_0_0_0_0_1_0.html")
         val firstLinkedMap = provider.exploreExpandedPageDataSourceMap
@@ -107,11 +109,47 @@ class LinovelibExplorePageProviderHostTest {
         firstLinked.getResultFlow().toList()
         latest.getResultFlow().toList()
 
-        assertEquals(listOf("科幻"), searched)
+        assertEquals(listOf("原创标签"), searched)
         assertEquals(listOf(
             "${LinovelibUrls.HOST}/wenku/lastupdate_56_0_0_0_0_0_0_1_0.html",
             "${LinovelibUrls.HOST}/wenku/goodnum_56_0_0_0_0_0_0_1_0.html"
         ), requested)
+    }
+
+    @Test
+    fun staticThemeLinksResolveDirectlyWithoutMetadataAndYieldToLearnedTargets() = runBlocking {
+        val parser = LinovelibHtmlParser()
+        val metadata = LinovelibMetadataStore()
+        val requested = mutableListOf<String>()
+        val provider = LinovelibExplorePageProvider(
+            htmlLoader = { url ->
+                requested += url
+                """<a class="book-layout" href="/novel/100.html"><span class="book-title">Book</span></a>"""
+            },
+            parser = parser,
+            searchRelated = { error("Known static theme must not fall back to keyword search") },
+            metadata = metadata,
+            loadHomepageRows = { error("Unexpected homepage load") }
+        )
+
+        val inferenceId = provider.registerRelatedPage("推理")
+        provider.exploreExpandedPageDataSourceMap.getValue(inferenceId).getResultFlow().toList()
+
+        // 详情页动态学到的链接优先覆盖静态映射。
+        parser.parseBookInformation("100", """
+            <h1 class="book-title">Book</h1>
+            <span class="tag-small-group"><em class="tag-small red"><a href="/wenku/goodnum_97_0_0_0_0_0_0_1_0.html">推理</a></em></span>
+        """).also(metadata::rememberBook)
+        assertEquals(inferenceId, provider.registerRelatedPage("推理"))
+        provider.exploreExpandedPageDataSourceMap.getValue(inferenceId).getResultFlow().toList()
+
+        assertEquals(
+            listOf(
+                "${LinovelibUrls.HOST}/wenku/lastupdate_97_0_0_0_0_0_0_1_0.html",
+                "${LinovelibUrls.HOST}/wenku/goodnum_97_0_0_0_0_0_0_1_0.html"
+            ),
+            requested
+        )
     }
 
     @Test
@@ -180,14 +218,64 @@ class LinovelibExplorePageProviderHostTest {
             javaClass.getResource("/html/home-modules-20261027.html")!!.readText()
         }.exploreTapPageDataSourceMap.values
         for (tab in tabs) {
-            val hint = tab.getRowsFlow().last().single()
-            assertEquals("加载失败，请下拉刷新", hint.title)
-            assertTrue(hint.bookList.isEmpty())
-            assertFalse(hint.expandable)
+            assertRetryHint(tab.title, tab.getRowsFlow().last().single())
         }
         offline = false
         val rows = tabs.single { it.title == "推荐" }.getRowsFlow().last()
         assertEquals(listOf(10, 6, 6), rows.map { it.bookList.size })
+        val wenku = tabs.single { it.title == "文库" }.getRowsFlow().last().single()
+        assertEquals("全部轻小说", wenku.title)
+        assertTrue(wenku.bookList.isNotEmpty())
+    }
+
+    @Test
+    fun emptyOrRuntimeFailedTabsShowRetryHintWhilePropagatingCancellation() = runBlocking {
+        val emptyTabs = provider { "<html><body><p>Interstitial</p></body></html>" }.exploreTapPageDataSourceMap.values
+        for (tab in emptyTabs) {
+            assertRetryHint(tab.title, tab.getRowsFlow().last().single())
+        }
+
+        val loggedErrors = mutableListOf<String>()
+        val parser = LinovelibHtmlParser()
+        val crashedProvider = LinovelibExplorePageProvider(
+            htmlLoader = { error("Unexpected parse failure") },
+            parser = parser,
+            searchRelated = { flowOf(SearchResult.End()) },
+            metadata = LinovelibMetadataStore(),
+            loadHomepageRows = { error("Unexpected parse failure") },
+            diagnostics = LinovelibDiagnostics { _, _, message, _ -> loggedErrors += message }
+        )
+        for (tab in crashedProvider.exploreTapPageDataSourceMap.values) {
+            assertRetryHint(tab.title, tab.getRowsFlow().last().single())
+        }
+        assertEquals(3, loggedErrors.count { it.startsWith("EXPLORE_TAB_ERROR ") })
+
+        val cancelled = CancellationException("cancelled")
+        for (tab in provider { throw cancelled }.exploreTapPageDataSourceMap.values) {
+            assertSame(cancelled, runCatching { tab.getRowsFlow().last() }.exceptionOrNull())
+        }
+    }
+
+    @Test
+    fun wenkuRefreshRestoresThePreviewAndExpandedEntryAfterFailure() = runBlocking {
+        var requests = 0
+        val provider = provider {
+            if (++requests == 1) "<html>Unavailable</html>"
+            else """<a class="book-layout" href="/novel/100.html"><span class="book-title">Book</span></a>"""
+        }
+        val wenku = provider.exploreTapPageDataSourceMap.values.single { it.title == "文库" }
+        val hint = wenku.getRowsFlow().last().single()
+        assertRetryHint(wenku.title, hint)
+
+        val restored = wenku.getRowsFlow().last().single()
+        assertEquals("全部轻小说", restored.title)
+        assertEquals("100", restored.bookList.single().id)
+        assertTrue(restored.expandable)
+        assertEquals(LinovelibExplorePageProvider.WENKU_PAGE_ID, restored.expandedPageDataSourceId)
+        val expanded = provider.exploreExpandedPageDataSourceMap.getValue(requireNotNull(restored.expandedPageDataSourceId))
+        val books = expanded.getResultFlow().toList().filterIsInstance<SearchResult.MultipleBook>()
+        assertEquals("100", books.single().bookInformation.id)
+        assertEquals(2, requests)
     }
 
     @Test
@@ -218,6 +306,113 @@ class LinovelibExplorePageProviderHostTest {
                 withTimeout(1_000) { collection.cancelAndJoin() }
             }
         }
+    }
+
+    @Test
+    fun expandingTopfullRankingPassesUrlToListParserAndMarksBlankStatusBooksComplete() = runBlocking {
+        withTimeout(2_000) {
+            val topUrl = LinovelibUrls.top(LinovelibUrls.HOST)
+            val topfullPage1Url = "${LinovelibUrls.HOST}/topfull/allvisit/1.html"
+            val topfullPage2Url = "${LinovelibUrls.HOST}/topfull/allvisit/2.html"
+            val regularTopUrl = "${LinovelibUrls.HOST}/top/allvisit/1.html"
+            val requested = mutableListOf<String>()
+            val metadata = LinovelibMetadataStore()
+            val parser = LinovelibHtmlParser()
+            val provider = LinovelibExplorePageProvider(
+                htmlLoader = { url ->
+                    requested += url
+                    when (url) {
+                        topUrl -> """
+                            <div class="category-list">
+                              <a class="fl-header" href="/topfull/allvisit/1.html"><div class="fl-header-l">完本榜</div></a>
+                              <ul class="fl-content">
+                                <li><a href="/novel/101.html">Completed Preview</a></li>
+                              </ul>
+                            </div>
+                            <div class="category-list">
+                              <a class="fl-header" href="/top/allvisit/1.html"><div class="fl-header-l">总点击榜</div></a>
+                              <ul class="fl-content">
+                                <li><a href="/novel/201.html">Ongoing Preview</a></li>
+                              </ul>
+                            </div>
+                        """.trimIndent()
+                        topfullPage1Url -> """
+                            <ol class="book-ol">
+                              <li class="book-li"><a class="book-layout" href="/novel/101.html">
+                                <h4 class="book-title">Completed Blank</h4>
+                              </a></li>
+                              <li class="book-li"><a class="book-layout" href="/novel/102.html">
+                                <h4 class="book-title">Explicit Ongoing</h4>
+                                <div class="book-meta-r"><span class="tag-small-group">
+                                  <em class="tag-small red">连载中</em>
+                                </span></div>
+                              </a></li>
+                            </ol>
+                            <div id="pagelink"><a class="last" href="/topfull/allvisit/2.html">2</a></div>
+                        """.trimIndent()
+                        topfullPage2Url -> """
+                            <ol class="book-ol">
+                              <li class="book-li"><a class="book-layout" href="/novel/103.html">
+                                <h4 class="book-title">Completed Page Two</h4>
+                              </a></li>
+                            </ol>
+                            <div id="pagelink"><a class="last" href="/topfull/allvisit/2.html">2</a></div>
+                        """.trimIndent()
+                        regularTopUrl -> """
+                            <ol class="book-ol">
+                              <li class="book-li"><a class="book-layout" href="/novel/201.html">
+                                <h4 class="book-title">Regular Blank</h4>
+                              </a></li>
+                            </ol>
+                        """.trimIndent()
+                        else -> error("Unexpected URL: $url")
+                    }
+                },
+                parser = parser,
+                searchRelated = { error("Expanded rankings must not fall back to search") },
+                metadata = metadata,
+                loadHomepageRows = { error("Unexpected homepage load") }
+            )
+
+            val rankingTab = provider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
+            val rows = rankingTab.getRowsFlow().last()
+            assertEquals(listOf("完本榜", "总点击榜"), rows.map { it.title })
+            assertEquals(listOf("101"), rows[0].bookList.map { it.id })
+            assertEquals(listOf("201"), rows[1].bookList.map { it.id })
+
+            val topfullPage = provider.exploreExpandedPageDataSourceMap
+                .getValue(requireNotNull(rows[0].expandedPageDataSourceId))
+            val topfullBooks = mutableListOf<SearchResult.MultipleBook>()
+            topfullPage.getResultFlow().collect { result ->
+                if (result is SearchResult.MultipleBook) {
+                    topfullBooks += result
+                    if (result.bookInformation.id == "102") {
+                        topfullPage.loadMore()
+                    }
+                }
+            }
+            assertEquals(
+                listOf("101" to true, "102" to false, "103" to true),
+                topfullBooks.map { it.bookInformation.id to it.bookInformation.isComplete }
+            )
+
+            val regularTopPage = provider.exploreExpandedPageDataSourceMap
+                .getValue(requireNotNull(rows[1].expandedPageDataSourceId))
+            val regularBooks = regularTopPage.getResultFlow().toList()
+                .filterIsInstance<SearchResult.MultipleBook>()
+            assertEquals(
+                listOf("201" to false),
+                regularBooks.map { it.bookInformation.id to it.bookInformation.isComplete }
+            )
+            assertEquals(listOf(topUrl, topfullPage1Url, topfullPage2Url, regularTopUrl), requested)
+        }
+    }
+
+    private fun assertRetryHint(tab: String, hint: ExploreBooksRow) {
+        assertEquals(tab, "加载失败，请下拉刷新", hint.title)
+        assertTrue(tab, hint.bookList.isEmpty())
+        assertFalse(tab, hint.expandable)
+        assertNull(tab, hint.expandedPageDataSourceId)
     }
 
     private fun provider(htmlLoader: suspend (String) -> String): LinovelibExplorePageProvider {

@@ -217,18 +217,17 @@ internal class LinovelibHtmlParser(
                 }
                 sections.mapNotNull { (heading, content) ->
                     val title = heading?.text()?.trim().orEmpty()
+                    if (title.isEmpty()) return@mapNotNull null
+                    // Rankings share one More link; the wenku /sort/ link is a category index.
+                    val expandedUrl = if (rankingTabs == null || heading?.hasClass("active") == true) {
+                        expandedListUrl(module, ".module-header a.module-header-btn[href]")
+                    } else null
+                    val defaultComplete = isCompletedListUrl(expandedUrl)
                     val books = content
                         .select("a.module-slide-a[href], a.book-layout[href]")
-                        .mapNotNull(::parseExploreBook)
+                        .mapNotNull { parseExploreBook(it, defaultComplete) }
                         .distinctBy { it.id }
-                    if (title.isEmpty() || books.isEmpty()) null else ParsedExploreRow(
-                        title,
-                        books,
-                        // Rankings share one More link; the wenku /sort/ link is a category index.
-                        if (rankingTabs == null || heading?.hasClass("active") == true) {
-                            expandedListUrl(module, ".module-header a.module-header-btn[href]")
-                        } else null
-                    )
+                    if (books.isEmpty()) null else ParsedExploreRow(title, books, expandedUrl)
                 }
             }
     }
@@ -238,22 +237,22 @@ internal class LinovelibHtmlParser(
         return document.select(".category-list")
             .mapNotNull { category ->
                 val title = category.selectFirst(".fl-header-l")?.text()?.trim().orEmpty()
+                if (title.isEmpty()) return@mapNotNull null
+                val expandedUrl = expandedListUrl(category, "a.fl-header[href], a.fl-content-li-more[href]")
+                val defaultComplete = isCompletedListUrl(expandedUrl)
                 val books = category.select(".fl-content a[href*=/novel/]")
-                    .mapNotNull(::parseExploreBook)
+                    .mapNotNull { parseExploreBook(it, defaultComplete) }
                     .distinctBy { it.id }
-                if (title.isEmpty() || books.isEmpty()) null else ParsedExploreRow(
-                    title,
-                    books,
-                    expandedListUrl(category, "a.fl-header[href], a.fl-content-li-more[href]")
-                )
+                if (books.isEmpty()) null else ParsedExploreRow(title, books, expandedUrl)
             }
     }
 
     /** Null means unrecognized; an empty book list means a recognized empty page. */
     fun parseListPage(html: String, baseUrl: String = host): ParsedListPage? {
         val document = Jsoup.parse(html, baseUrl)
+        val defaultComplete = isCompletedListUrl(baseUrl)
         val books = document.select("a.book-layout[href]")
-            .mapNotNull(::parseExploreBook)
+            .mapNotNull { parseExploreBook(it, defaultComplete) }
             .distinctBy { it.id }
         if (books.isEmpty()) {
             val list = document.selectFirst("ol.book-ol") ?: return null
@@ -261,8 +260,12 @@ internal class LinovelibHtmlParser(
             if (list.select(".book-li, a[href*=/novel/]").isNotEmpty()) return null
         }
         val nextPageUrl = document.selectFirst("#pagelink a.next[href]")
-            ?.takeIf { it.attr("href") != "#" }
+            ?.takeIf { link ->
+                val href = link.attr("href").trim()
+                href.isNotEmpty() && !href.startsWith("#")
+            }
             ?.absUrl("href")
+            ?.takeIf { it.isNotEmpty() }
         return ParsedListPage(books, parseLastPage(document), nextPageUrl)
     }
 
@@ -271,11 +274,56 @@ internal class LinovelibHtmlParser(
             .mapNotNull { link -> runCatching { URI(link.absUrl("href")) }.getOrNull() }
             .iterator()
         if (!candidates.hasNext()) return null
-        val expectedHost = URI(host).host
+        val expectedOrigin = URI(host)
         return candidates.asSequence().firstOrNull { url ->
-            url.host == expectedHost && url.scheme == "https" &&
-                (url.path.startsWith("/wenku/") || TOP_PAGE.matches(url.path))
+            val rawPath = url.rawPath ?: return@firstOrNull false
+            isSameOrigin(url, expectedOrigin) &&
+                (isValidWenkuPath(rawPath) || rawTopPagePath(url) != null)
         }?.toString()
+    }
+
+    private fun isCompletedListUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val rawPath = rawTopPagePath(uri) ?: return false
+        if (!rawPath.startsWith("/topfull/")) return false
+        val origin = runCatching { URI(host) }.getOrNull() ?: return false
+        return isSameOrigin(uri, origin)
+    }
+
+    private fun isValidWenkuPath(rawPath: String): Boolean =
+        rawPath.startsWith("/wenku/") &&
+            !ENCODED_PATH_TRAVERSAL.containsMatchIn(rawPath) &&
+            rawPath.split('/').none { it == "." || it == ".." }
+
+    private fun rawTopPagePath(uri: URI): String? {
+        val rawPath = uri.rawPath ?: return null
+        if (!TOP_PAGE.matches(rawPath)) return null
+        if (ENCODED_PATH_TRAVERSAL.containsMatchIn(rawPath)) return null
+        if (rawPath.split('/').any { it == "." || it == ".." }) return null
+        return rawPath
+    }
+
+    private fun isSameOrigin(uri: URI, origin: URI): Boolean {
+        val uriScheme = uri.scheme ?: return false
+        val originScheme = origin.scheme ?: return false
+        if (!originScheme.equals("https", ignoreCase = true) && !originScheme.equals("http", ignoreCase = true)) {
+            return false
+        }
+        val uriHost = uri.host ?: return false
+        val originHost = origin.host ?: return false
+        return uri.rawUserInfo == null &&
+            origin.rawUserInfo == null &&
+            uriScheme.equals(originScheme, ignoreCase = true) &&
+            uriHost.equals(originHost, ignoreCase = true) &&
+            effectivePort(uri) == effectivePort(origin)
+    }
+
+    private fun effectivePort(uri: URI): Int = when {
+        uri.port != -1 -> uri.port
+        uri.scheme.equals("https", ignoreCase = true) -> 443
+        uri.scheme.equals("http", ignoreCase = true) -> 80
+        else -> -1
     }
 
     private fun parseLastPage(document: Element): Int {
@@ -291,11 +339,8 @@ internal class LinovelibHtmlParser(
             ?: 1
     }
 
-    /** [keyword] is a trimmed user query or an HTTP response URL. */
-    fun bookIdFromKeyword(keyword: String): String? {
-        if (keyword.all(Char::isDigit) && keyword.isNotEmpty()) return keyword
-        return bookIdFromHref(keyword)
-    }
+    // 搜索响应的查询参数可能含有用户粘贴的书籍网址，只从最终地址的路径判断是否跳转到详情。
+    fun bookIdFromUrl(url: String): String? = bookIdFromHref(url.substringBefore('?').substringBefore('#'))
 
     private fun bookIdFromHref(href: String): String? {
         return BOOK_ID
@@ -304,7 +349,7 @@ internal class LinovelibHtmlParser(
             ?.get(1)
     }
 
-    private fun parseExploreBook(element: Element): ParsedExploreBook? {
+    private fun parseExploreBook(element: Element, defaultComplete: Boolean = false): ParsedExploreBook? {
         val id = bookIdFromHref(element.attr("href")) ?: return null
         val image = element.selectFirst("img")
         val visibleTitle = element.selectFirst(".module-slide-caption, .book-title")
@@ -343,7 +388,7 @@ internal class LinovelibHtmlParser(
             tags = themes.split(' ').filter(String::isNotBlank),
             publishingHouse = publisher,
             wordCount = parseWordCount(LIST_WORD_COUNT.matchEntire(wordCountText)),
-            isComplete = STATUS_COMPLETE.matches(status)
+            isComplete = if (status.isNotBlank()) STATUS_COMPLETE.matches(status) else defaultComplete
         )
     }
 
@@ -467,8 +512,9 @@ internal class LinovelibHtmlParser(
         val STATUS_COMPLETE = Regex("完[结結]")
         val NON_WHITESPACE = Regex("""\S""")
         val TOP_PAGE = Regex("""/top(?:full)?/[^/]+/\d+\.html""")
+        val ENCODED_PATH_TRAVERSAL = Regex("""%(?:2[eEfF]|5[cC])""")
         val PAGE_COUNT = Regex("""\u7b2c\d+/(\d+)\u9875""")
-        val BOOK_ID = Regex("""/novel/(\d+)""")
+        val BOOK_ID = Regex("""/novel/(\d+)(?=$|[./?#])""")
         val CHAPTER_ID = Regex("""/novel/\d+/(\d+)(?:_\d+)?\.html""")
         val WORD_COUNT = Regex("""([\d.]+)\s*([\u842c\u4e07]?)\u5b57""")
         val LIST_WORD_COUNT = Regex("""(\d+(?:\.\d+)?)\s*([万萬]?)字?""")

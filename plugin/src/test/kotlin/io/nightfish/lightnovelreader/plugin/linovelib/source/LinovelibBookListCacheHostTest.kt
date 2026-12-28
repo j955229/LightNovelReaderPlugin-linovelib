@@ -161,7 +161,9 @@ class LinovelibBookListCacheHostTest {
             }
         }
         val ranking = provider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
-        assertTrue(ranking.getRowsFlow().toList().last().isEmpty())
+        val unrecognizedHint = ranking.getRowsFlow().toList().last().single()
+        assertEquals("加载失败，请下拉刷新", unrecognizedHint.title)
+        assertTrue(unrecognizedHint.bookList.isEmpty())
         repeat(2) {
             val row = ranking.getRowsFlow().toList().last().single()
             assertEquals("Monthly ranking", row.title)
@@ -181,9 +183,9 @@ class LinovelibBookListCacheHostTest {
             searchRelated = { error("Linked lists must not fall back to search") },
             metadata = metadata,
             loadHomepageRows = { error("Unexpected homepage load") },
-            listPageParser = { html ->
+            listPageParser = { html, baseUrl ->
                 onListParse()
-                parser.parseListPage(html)
+                parser.parseListPage(html, baseUrl)
             }
         )
     }
@@ -205,4 +207,4 @@ class LinovelibBookListCacheHostTest {
 internal fun testListPageLoader(
     parser: LinovelibHtmlParser = LinovelibHtmlParser(),
     htmlLoader: suspend (String) -> String
-): suspend (String) -> ParsedListPage? = { url -> parser.parseListPage(htmlLoader(url)) }
+): suspend (String) -> ParsedListPage? = { url -> parser.parseListPage(htmlLoader(url), url) }

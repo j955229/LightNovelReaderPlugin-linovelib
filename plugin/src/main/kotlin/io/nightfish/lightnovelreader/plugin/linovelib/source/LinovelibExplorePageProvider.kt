@@ -9,7 +9,6 @@ import io.nightfish.lightnovelreader.api.web.explore.ExploreTapPageDataSource
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import java.io.IOException
 
 internal class LinovelibExplorePageProvider(
     private val htmlLoader: suspend (String) -> String,
@@ -19,9 +18,14 @@ internal class LinovelibExplorePageProvider(
     private val metadata: LinovelibMetadataStore,
     private val loadHomepageRows: suspend () -> List<ParsedExploreRow>,
     private val reenabledPages: () -> Map<String, ExploreExpandedPageDataSource> = { emptyMap() },
-    private val listPageParser: (String) -> ParsedListPage? = { parser.parseListPage(it) }
+    private val listPageParser: (html: String, baseUrl: String) -> ParsedListPage? = parser::parseListPage,
+    private val diagnostics: LinovelibDiagnostics = LinovelibDiagnostics { _, _, _, _ -> }
 ) : AbstractDefaultExplorePageProvider() {
-    private data class ExpandedPageDefinition(val title: String, val targetUrl: String?)
+    private data class ExpandedPageDefinition(
+        val title: String,
+        val targetUrl: String?,
+        val isStaticFallback: Boolean = false
+    )
 
     private val definitionLock = Any()
     private val expandedPageDefinitions = linkedMapOf<String, ExpandedPageDefinition>()
@@ -42,40 +46,40 @@ internal class LinovelibExplorePageProvider(
             // The host keeps one page per ViewModel; construction must never start I/O.
             val pages = reenabledPages().toMutableMap()
             for ((id, definition) in definitions) {
-                if (definition.targetUrl != null || id !in pages) pages[id] = createExpandedPage(id, definition)
+                if ((definition.targetUrl != null && !definition.isStaticFallback) || id !in pages) {
+                    pages[id] = createExpandedPage(id, definition)
+                }
             }
             return pages
         }
 
     init {
         registerExpandedPageDefinition(WENKU_PAGE_ID, ExpandedPageDefinition("文库", defaultWenkuUrl))
-        registerTapPage(LinovelibRowsExploreTapPage("推荐") {
+        registerTapPage(LinovelibRowsExploreTapPage("推荐", diagnostics) {
             val rows = loadHomepageRows()
             LinovelibDataSourceConfiguration.recommendationTitles
                 .mapNotNull { title -> rows.firstOrNull { it.title == title } }
                 .map { displayRow(it) }
         })
-        registerTapPage(LinovelibRowsExploreTapPage("排行") {
+        registerTapPage(LinovelibRowsExploreTapPage("排行", diagnostics) {
             val url = LinovelibUrls.top(host)
             rankings.load(url) {
                 parser.parseRankingRows(htmlLoader(url)).takeIf { it.isNotEmpty() }
             }.orEmpty().map { displayRow(it) }
         })
-        registerTapPage(LinovelibRowsExploreTapPage("文库") {
-            val books = loadListPage(defaultWenkuUrl)?.books.orEmpty()
-                .take(MAX_WENKU_PREVIEW_BOOKS)
-            val row = ParsedExploreRow("全部轻小说", books)
+        registerTapPage(LinovelibRowsExploreTapPage("文库", diagnostics) {
+            val page = loadListPage(defaultWenkuUrl) ?: return@LinovelibRowsExploreTapPage emptyList()
+            val row = ParsedExploreRow("全部轻小说", page.books.take(MAX_WENKU_PREVIEW_BOOKS))
             listOf(displayRow(row, WENKU_PAGE_ID))
         })
     }
 
     private suspend fun loadListPage(url: String): ParsedListPage? {
-        val fetch: suspend () -> ParsedListPage? = { listPageParser(htmlLoader(url)) }
+        val fetch: suspend () -> ParsedListPage? = { listPageParser(htmlLoader(url), url) }
         return if (url == defaultWenkuUrl) defaultWenku.load(fetch = fetch) else booklists.load(url, fetch)
     }
 
     private fun displayRow(row: ParsedExploreRow, fixedExpandedPageId: String? = null): ExploreBooksRow {
-        metadata.rememberBooks(row.books)
         val pageId = fixedExpandedPageId ?: row.expandedUrl?.let { url ->
             "linovelib-list-${url.removePrefix(host)}".also { id ->
                 registerExpandedPageDefinition(id, ExpandedPageDefinition(row.title, url))
@@ -107,18 +111,31 @@ internal class LinovelibExplorePageProvider(
         val displayTag = tag.trim()
         val baseId = "$RELATED_PAGE_ID-${Integer.toHexString(displayTag.hashCode())}"
         synchronized(definitionLock) {
-            val targetUrl = metadata.relatedTarget(displayTag)
+            val learnedTarget = metadata.relatedTarget(displayTag)
+            val staticTarget = if (learnedTarget == null) LinovelibWenkuFilters.staticThemeUrl(host, displayTag) else null
+            val fallbackTarget = learnedTarget ?: staticTarget
             var pageId = baseId
             var suffix = 2
             while (true) {
                 val existing = expandedPageDefinitions[pageId]
                 if (existing == null) {
-                    expandedPageDefinitions[pageId] = ExpandedPageDefinition(displayTag, targetUrl)
+                    expandedPageDefinitions[pageId] = ExpandedPageDefinition(
+                        title = displayTag,
+                        targetUrl = fallbackTarget,
+                        isStaticFallback = learnedTarget == null && staticTarget != null
+                    )
                     return pageId
                 }
                 if (existing.title == displayTag) {
-                    if (targetUrl != null && targetUrl != existing.targetUrl) {
-                        expandedPageDefinitions[pageId] = existing.copy(targetUrl = targetUrl)
+                    // 已登记的动态链接在元数据淘汰后仍应保留，不被静态主题链接覆盖。
+                    val updated = when {
+                        learnedTarget != null -> existing.copy(targetUrl = learnedTarget, isStaticFallback = false)
+                        existing.targetUrl == null && staticTarget != null ->
+                            existing.copy(targetUrl = staticTarget, isStaticFallback = true)
+                        else -> existing
+                    }
+                    if (updated != existing) {
+                        expandedPageDefinitions[pageId] = updated
                     }
                     return pageId
                 }
@@ -150,6 +167,7 @@ internal class LinovelibExplorePageProvider(
 
 private class LinovelibRowsExploreTapPage(
     override val title: String,
+    private val diagnostics: LinovelibDiagnostics,
     private val rowsLoader: suspend () -> List<ExploreBooksRow>
 ) : ExploreTapPageDataSource {
     override fun getRowsFlow(): Flow<List<ExploreBooksRow>> = flow {
@@ -157,10 +175,12 @@ private class LinovelibRowsExploreTapPage(
         emit(emptyList())
         val rows = try {
             rowsLoader()
-        } catch (_: IOException) {
-            // API 3 宿主把空列表视为加载中，失败时用一行标题提示重试。
-            listOf(ExploreBooksRow("加载失败，请下拉刷新", emptyList()))
+        } catch (failure: Exception) {
+            failure.rethrowIfCancellation()
+            diagnostics.error("EXPLORE_TAB_ERROR", failure, mapOf("tab" to title))
+            emptyList()
         }
-        emit(rows)
+        // API 3 宿主把空列表视为加载中，失败时统一显示不可展开的重试提示。
+        emit(rows.ifEmpty { listOf(ExploreBooksRow("加载失败，请下拉刷新", emptyList())) })
     }
 }

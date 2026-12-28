@@ -3,6 +3,8 @@ package io.nightfish.lightnovelreader.plugin.linovelib.source
 import io.nightfish.lightnovelreader.api.web.explore.filter.SingleChoiceFilter
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.async
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -13,6 +15,78 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LinovelibRelatedSearchHostTest {
+    @Test
+    fun relatedRedirectCannotDuplicateAnExistingBookOrHideEarlierResultsOnFailure() = runBlocking {
+        withTimeout(2_000) {
+            for (html in listOf("<h1 class=book-title>Book 100</h1>", "<h1>Invalid</h1>")) {
+                val source = testWebDataSource { url ->
+                    if (url.endsWith("_2.html")) {
+                        LinovelibHtmlResponse("${LinovelibUrls.HOST}/novel/100.html", html)
+                    } else {
+                        LinovelibHtmlResponse(url, searchPage(listOf("100"), "/search/Author_2.html"))
+                    }
+                }
+                val explore = source.explorePageProvider as LinovelibExplorePageProvider
+                val id = explore.registerRelatedPage("作者：Author")
+                val page = explore.exploreExpandedPageDataSourceMap.getValue(id)
+                val displayed = mutableListOf<String>()
+                page.getResultFlow().collect {
+                    assertTrue(it !is SearchResult.Error)
+                    if (it is SearchResult.MultipleBook) {
+                        displayed += it.bookInformation.id
+                        page.loadMore()
+                    }
+                }
+                assertEquals(listOf("100"), displayed)
+            }
+        }
+    }
+
+    @Test
+    fun relatedSearchWaitsForLoadMoreAndSkipsPagesWithoutNewBooks() = runBlocking {
+        withTimeout(5_000) {
+            val requested = mutableListOf<String>()
+            val second = CompletableDeferred<Unit>()
+            val source = testWebDataSource { url ->
+                requested += url
+                val html = when (requested.size) {
+                    1 -> searchPage(listOf("10"), "/search/Author_2.html")
+                    2 -> {
+                        second.await()
+                        searchPage(listOf("10"), "/search/Author_3.html")
+                    }
+                    3 -> searchPage(emptyList(), "/search/Author_4.html")
+                    4 -> searchPage(listOf("20", "10"), "/search/Author_5.html")
+                    else -> searchPage(listOf("30"))
+                }
+                LinovelibHtmlResponse(url, html)
+            }
+            val explore = source.explorePageProvider as LinovelibExplorePageProvider
+            val id = explore.registerRelatedPage("作者：86")
+            val page = explore.exploreExpandedPageDataSourceMap.getValue(id)
+            val displayed = mutableListOf<String>()
+            val collection = async(start = CoroutineStart.UNDISPATCHED) {
+                page.getResultFlow().collect {
+                    if (it is SearchResult.MultipleBook) displayed += it.bookInformation.id
+                }
+            }
+            assertEquals(listOf("10"), displayed)
+            assertEquals(listOf(LinovelibUrls.search(LinovelibUrls.HOST, "86")), requested)
+            page.loadMore()
+            yield()
+            assertEquals(2, requested.size)
+            page.loadMore()
+            second.complete(Unit)
+            yield()
+            assertEquals(listOf("10", "20"), displayed)
+            assertEquals(4, requested.size)
+            page.loadMore()
+            collection.await()
+            assertEquals(listOf("10", "20", "30"), displayed)
+            assertEquals(5, requested.size)
+        }
+    }
+
     @Test
     fun emptyMiddlePagesContinueUsingTheFirstPagesLastPage() = runBlocking {
         val requested = mutableListOf<String>()
@@ -125,7 +199,11 @@ class LinovelibRelatedSearchHostTest {
         val pageId = explore.registerRelatedPage("作者：\u3000 Author")
         val page = explore.exploreExpandedPageDataSourceMap.getValue(pageId)
 
-        val results = page.getResultFlow().toList()
+        val results = withTimeout(5_000) {
+            val collection = async(start = CoroutineStart.UNDISPATCHED) { page.getResultFlow().toList() }
+            page.loadMore()
+            collection.await()
+        }
 
         assertEquals(listOf(
             LinovelibUrls.search(LinovelibUrls.HOST, "Author"),
@@ -223,7 +301,7 @@ class LinovelibRelatedSearchHostTest {
         val host = LinovelibUrls.HOST
         val filterSet = LinovelibWenkuFilters(host)
         val choices = filterSet.filters.map { it as SingleChoiceFilter }
-        choices.zip(listOf("韩国轻小说", "不限", "恋爱", "收藏数", "未动画化", "50-100万", "接近尾声"))
+        choices.zip(listOf("韩国轻小说", "不限", "恋爱", "不限", "不限", "收藏数", "未动画化", "50-100万", "接近尾声"))
             .forEach { (filter, value) -> filter.value = value }
         // Verified by applying these controls on the public wenku page.
         val expected = "$host/wenku/goodnum_64_4_2_5_0_0_3_1_0.html"
@@ -247,7 +325,7 @@ class LinovelibRelatedSearchHostTest {
             page.loadMore()
             first.await()
         }
-        choices[6].value = "已经完本"
+        choices.last().value = "已经完本"
         withTimeout(1_000) {
             val refreshed = async { page.getResultFlow().toList() }
             while (requested.size < 3) yield()
@@ -285,13 +363,17 @@ class LinovelibRelatedSearchHostTest {
     }
 
     @Test
-    fun expandedRelatedPageSearchesCurrentAuthorOrTag() = runBlocking {
+    fun expandedRelatedPageAlsoDeduplicatesResultsFromAProviderWithoutPagingCallbacks() = runBlocking {
         val requested = mutableListOf<String>()
         val related = LinovelibRelatedExpandedPageDataSource(
             { keyword ->
                 requested += keyword
                 val summary = ParsedExploreBook("3247", "SAO", "川原礫", "").toParsedBookInformation()
-                flowOf(SearchResult.MultipleBook(summary.toMutableBookInformation()), SearchResult.End())
+                flowOf(
+                    SearchResult.MultipleBook(summary.toMutableBookInformation()),
+                    SearchResult.MultipleBook(summary.toMutableBookInformation()),
+                    SearchResult.End()
+                )
             },
             "\u4f5c\u8005\uff1a\u5ddd\u539f\u792b"
         )
@@ -444,7 +526,7 @@ class LinovelibRelatedSearchHostTest {
 
         assertEquals(listOf("推荐", "排行", "文库"),
             provider.explorePageIdList.map { provider.exploreTapPageDataSourceMap.getValue(it).title })
-        assertEquals(7, provider.exploreExpandedPageDataSourceMap
+        assertEquals(9, provider.exploreExpandedPageDataSourceMap
             .getValue(LinovelibExplorePageProvider.WENKU_PAGE_ID).filters.size)
 
         val pageId = provider.registerRelatedPage("  \u79d1\u5e7b  ")

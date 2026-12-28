@@ -6,6 +6,9 @@ import org.jsoup.nodes.Element
 import java.net.HttpCookie
 import java.net.URI
 
+internal fun URI.hasSameSearchOrigin(other: URI): Boolean =
+    scheme == other.scheme && rawAuthority == other.rawAuthority
+
 internal val SEARCH_CODE = Regex("[A-Za-z0-9]{4}")
 
 internal fun interface LinovelibSearchPrompt {
@@ -59,7 +62,7 @@ internal class LinovelibSearchSession(
     }
 
     private fun isSearchResult(response: LinovelibHtmlResponse): Boolean =
-        parser.bookIdFromKeyword(response.finalUrl) != null ||
+        parser.bookIdFromUrl(response.finalUrl) != null ||
             response.listPage(parser) != null
 
     private fun verificationForm(response: LinovelibHtmlResponse): Element? {
@@ -118,7 +121,7 @@ internal class LinovelibSearchSession(
     }
 
     private fun trusted(uri: URI): URI {
-        require(uri.scheme == origin.scheme && uri.rawAuthority == origin.rawAuthority)
+        require(uri.hasSameSearchOrigin(origin))
         return uri
     }
 

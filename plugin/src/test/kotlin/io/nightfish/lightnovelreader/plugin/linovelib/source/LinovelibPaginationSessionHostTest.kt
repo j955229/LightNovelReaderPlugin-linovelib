@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,6 +25,44 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class LinovelibPaginationSessionHostTest {
+    @Test
+    fun repeatedLoadMoreWhileSecondPageIsInFlightCannotRequestTheThirdPage() = runBlocking {
+        withTimeout(5_000) {
+            val secondStarted = CompletableDeferred<Unit>()
+            val releaseSecond = CompletableDeferred<Unit>()
+            val displayed = Channel<String>(Channel.UNLIMITED)
+            var requests = 0
+            val page = LinovelibLinkedExpandedPageDataSource(
+                displayTag = "排行", targetUrl = "$HOST/top/weekvisit/1.html",
+                loadPage = testListPageLoader {
+                    if (++requests == 2) {
+                        secondStarted.complete(Unit)
+                        releaseSecond.await()
+                    }
+                    listPage(requests.toString(), lastPage = 3)
+                },
+                metadata = LinovelibMetadataStore()
+            )
+            val collection = launch {
+                page.getResultFlow().collect {
+                    if (it is SearchResult.MultipleBook) displayed.send(it.bookInformation.id)
+                }
+            }
+
+            assertEquals("1", displayed.receive())
+            page.loadMore()
+            secondStarted.await()
+            repeat(3) { page.loadMore() }
+            releaseSecond.complete(Unit)
+            assertEquals("2", displayed.receive())
+            yield()
+            assertEquals(2, requests)
+            page.loadMore()
+            assertEquals("3", displayed.receive())
+            collection.join()
+        }
+    }
+
     @Test
     fun twoPagesWithTheSameIdPaginateIndependentlyAndReturningToTheFirstKeepsItsSession() = runBlocking {
         withTimeout(5_000) {

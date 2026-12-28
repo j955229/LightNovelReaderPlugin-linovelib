@@ -28,7 +28,7 @@ class LinovelibSearchResponseHostTest {
             requested += url
             LinovelibHtmlResponse(url, pages.getValue(url))
         }.searchProvider
-        val initial = provider.search(provider.searchTypes.single(), "Book").toList()
+        val initial = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
         val repeated = provider.search(provider.searchTypes.single(), "\u3000 Book \u2003").toList()
         for (results in listOf(initial, repeated)) {
             assertEquals(listOf("1", "1", "2"), results.filterIsInstance<SearchResult.MultipleBook>().map { it.bookInformation.id })
@@ -51,7 +51,7 @@ class LinovelibSearchResponseHostTest {
                 LinovelibHtmlResponse(url, searchPage(listOf("1"), "/search/Book_2.html"))
             }.searchProvider
             repeat(2) {
-                val results = provider.search(provider.searchTypes.single(), "Book").toList()
+                val results = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
                 assertTrue(results.last() is SearchResult.End)
                 assertEquals(if (partial) 2 else 1, results.size)
                 if (partial) assertTrue(results.first() is SearchResult.MultipleBook)
@@ -65,13 +65,14 @@ class LinovelibSearchResponseHostTest {
         val events = mutableListOf<String>()
         val diagnostics = LinovelibDiagnostics { _, _, message, _ -> events += message }
         val provider = testWebDataSource(diagnostics = diagnostics) { url ->
-            val next = if (url.endsWith("PrivateLoop")) "#results" else null
+            val next = if (url.endsWith("PrivateLoop")) url else null
             LinovelibHtmlResponse(url, searchPage(listOf("1"), next))
         }.searchProvider
         val type = provider.searchTypes.single()
         repeat(2) { provider.search(type, "PrivateTitle").toList() }
         provider.searchRelated("PrivateLoop").toList()
         provider.search(type, "842163").toList()
+        provider.search(type, "${LinovelibUrls.HOST}/novel/842163.html").toList()
 
         assertTrue(events.none { "Private" in it || "842163" in it || LinovelibUrls.HOST in it })
         assertTrue(events.any { "page=1" in it && "books=1" in it })
@@ -107,7 +108,7 @@ class LinovelibSearchResponseHostTest {
                 } else failedHtml ?: error("Request failed"))
             }.searchProvider
             repeat(2) { attempt ->
-                val results = provider.search(provider.searchTypes.single(), "Book").toList()
+                val results = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
                 assertEquals((attempt + 1) * 2, requests)
                 assertEquals(2, results.size)
                 assertEquals("1", (results[0] as SearchResult.MultipleBook).bookInformation.id)
@@ -131,7 +132,9 @@ class LinovelibSearchResponseHostTest {
             if (url == second && cancelSecondPage) throw cancelled
             LinovelibHtmlResponse(url, if (url == first) searchPage(listOf("1"), second) else searchPage(listOf("2")))
         }.searchProvider
-        assertSame(cancelled, runCatching { provider.search(provider.searchTypes.single(), "Book").collect { results += it } }.exceptionOrNull())
+        assertSame(cancelled, runCatching {
+            provider.search(provider.searchTypes.single(), "Book").readAllSearchPages(results)
+        }.exceptionOrNull())
         assertEquals(listOf(first, second), requested)
         assertEquals(1, results.size)
         assertTrue(results.single() is SearchResult.MultipleBook)
@@ -142,7 +145,7 @@ class LinovelibSearchResponseHostTest {
         provider.search(provider.searchTypes.single(), "Book").take(1).toList()
         assertEquals(listOf(first), requested)
 
-        val completed = provider.search(provider.searchTypes.single(), "Book").toList()
+        val completed = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
         assertEquals(listOf(first, first, second), requested)
         assertEquals(listOf("1", "2"), completed.filterIsInstance<SearchResult.MultipleBook>().map { it.bookInformation.id })
         assertTrue(completed.last() is SearchResult.End)
@@ -179,7 +182,7 @@ class LinovelibSearchResponseHostTest {
     }
 
     @Test
-    fun relatedKeywordSharesTheCompleteListAndRestoresSummaryMetadataOnHit() = runBlocking {
+    fun relatedKeywordSharesTheCompleteListCacheWithNormalSearch() = runBlocking {
         var requests = 0
         val metadata = LinovelibMetadataStore()
         val provider = testWebDataSource(metadata) { url ->
@@ -187,15 +190,19 @@ class LinovelibSearchResponseHostTest {
         }.searchProvider
 
         val initial = provider.searchRelated("Book").toList()
-        assertTrue(initial.first() is SearchResult.MultipleBook)
-        metadata.rememberBooks((2..257).map { ParsedExploreBook(it.toString(), "Book $it", "", "") })
-        assertNull(metadata.fallbackBookInformation("1"))
+        val initialCard = (initial.first() as SearchResult.MultipleBook).bookInformation
+        assertEquals("1", initialCard.id)
+        assertEquals("Book 1", initialCard.title)
+        assertTrue(initial.last() is SearchResult.End)
 
         val repeated = provider.search(provider.searchTypes.single(), "Book").toList()
-        assertEquals("1", (repeated.first() as SearchResult.MultipleBook).bookInformation.id)
+        val repeatedCard = (repeated.first() as SearchResult.MultipleBook).bookInformation
+        assertEquals("1", repeatedCard.id)
+        assertEquals("Book 1", repeatedCard.title)
+        assertNotSame(initialCard, repeatedCard)
         assertTrue(repeated.last() is SearchResult.End)
-        assertEquals("1", metadata.fallbackBookInformation("1")?.id)
         assertEquals(1, requests)
+        assertNull(metadata.bookInformation("1"))
     }
 
     @Test
@@ -211,7 +218,7 @@ class LinovelibSearchResponseHostTest {
             })
         }.searchProvider
 
-        val results = provider.search(provider.searchTypes.single(), "Book").toList()
+        val results = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
 
         assertEquals(listOf("1", "2", "2", "3"), results.filterIsInstance<SearchResult.MultipleBook>().map { it.bookInformation.id })
         assertEquals(listOf("${LinovelibUrls.HOST}/search.html?searchkey=Book", nextUrl), requested)
@@ -272,19 +279,39 @@ class LinovelibSearchResponseHostTest {
             LinovelibHtmlResponse("${LinovelibUrls.HOST}/novel/3768.html", "")
         }.searchProvider
 
-        val direct = provider.search(provider.searchTypes.single(), "\u3000 3247 \u2003").toList()
-        assertEquals("3247", (direct.first() as SearchResult.SingleBook).bookId)
-        val empty = provider.search(provider.searchTypes.single(), " \u3000\u2003 ").toList()
+        val type = provider.searchTypes.single()
+        val empty = provider.search(type, " \u3000\u2003 ").toList()
+        assertEquals(2, empty.size)
         assertTrue(empty.first() is SearchResult.Empty)
-        for (results in listOf(direct, empty)) {
-            assertEquals(2, results.size)
-            assertTrue(results.last() is SearchResult.End)
-        }
+        assertTrue(empty.last() is SearchResult.End)
         assertTrue(requested.isEmpty())
 
-        val redirected = provider.search(provider.searchTypes.single(), "\u3000 SAO \u2003").toList()
-        assertEquals(listOf(LinovelibUrls.search(LinovelibUrls.HOST, "SAO")), requested)
-        assertEquals("3768", (redirected.first() as SearchResult.SingleBook).bookId)
+        val queries = listOf("86", "SAO", "${LinovelibUrls.HOST}/novel/3247.html")
+        for (query in queries) {
+            val results = provider.search(type, "\u3000 $query \u2003").toList()
+            assertEquals(2, results.size)
+            assertEquals("3768", (results.first() as SearchResult.SingleBook).bookId)
+            assertTrue(results.last() is SearchResult.End)
+        }
+        assertEquals(queries.map { LinovelibUrls.search(LinovelibUrls.HOST, it) }, requested)
+    }
+
+    @Test
+    fun numbersAndBookLinksAreSubmittedAsKeywords() = runBlocking {
+        val requested = mutableListOf<String>()
+        val provider = testWebDataSource { url ->
+            requested += url
+            LinovelibHtmlResponse(url, searchPage(listOf("2345")))
+        }.searchProvider
+
+        val queries = listOf("86", "${LinovelibUrls.HOST}/novel/3247.html?from=list#top", "/novel/3247/catalog")
+        for (query in queries) {
+            val results = provider.search(provider.searchTypes.single(), query).toList()
+            assertEquals(2, results.size)
+            assertEquals("2345", (results.first() as SearchResult.MultipleBook).bookInformation.id)
+            assertTrue(results.last() is SearchResult.End)
+        }
+        assertEquals(queries.map { LinovelibUrls.search(LinovelibUrls.HOST, it) }, requested)
     }
 
     @Test
@@ -293,5 +320,63 @@ class LinovelibSearchResponseHostTest {
         val results = provider.search(provider.searchTypes.single(), "query").toList()
         assertTrue(results.first() is SearchResult.Error)
         assertTrue(results.last() is SearchResult.End)
+    }
+
+    @Test
+    fun laterPageFailureKeepsFirstPageAndNotifiesUserWithoutEmittingHostError() = runBlocking {
+        val notifications = mutableListOf<String>()
+        val parser = LinovelibHtmlParser()
+        val metadata = LinovelibMetadataStore()
+        val secondUrl = "${LinovelibUrls.HOST}/search/Book_2.html"
+        var failFirstPage = false
+        var cancelSecondPage = false
+        val provider = LinovelibSearchProvider(
+            searchHtmlLoader = { url ->
+                when {
+                    failFirstPage -> error("First page down")
+                    url == secondUrl && cancelSecondPage -> throw SearchVerificationCancelled()
+                    url == secondUrl -> error("Second page down")
+                    else -> LinovelibHtmlResponse(url, searchPage(listOf("1"), secondUrl))
+                }
+            },
+            parser = parser,
+            diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
+            metadata = metadata,
+            details = LinovelibBookDetails({ error("Unused") }, parser, metadata = metadata),
+            onPartialPageError = { notifications += it }
+        )
+
+        val partial = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
+        assertEquals(listOf("1"), partial.filterIsInstance<SearchResult.MultipleBook>().map { it.bookInformation.id })
+        assertTrue(partial.none { it is SearchResult.Error })
+        assertTrue(partial.last() is SearchResult.End)
+        assertEquals(listOf("后续结果加载失败，已保留当前列表，可重新搜索重试"), notifications)
+
+        // 关联书单回退入口在后续页失败时展示书单文案。
+        val related = LinovelibRelatedExpandedPageDataSource(provider::searchRelated, "作者：Someone")
+        val relatedResults = mutableListOf<SearchResult>()
+        related.getResultFlow().collect { result ->
+            relatedResults += result
+            if (result is SearchResult.MultipleBook) related.loadMore()
+        }
+        assertEquals(listOf("1"), relatedResults.filterIsInstance<SearchResult.MultipleBook>().map { it.bookInformation.id })
+        assertEquals(
+            listOf(
+                "后续结果加载失败，已保留当前列表，可重新搜索重试",
+                "书单后续页加载失败，已保留当前列表"
+            ),
+            notifications
+        )
+
+        // 取消后续页验证不弹失败提示。
+        cancelSecondPage = true
+        provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
+        assertEquals(2, notifications.size)
+
+        // 首屏失败改走 SearchResult.Error，不重复弹 Toast 提示。
+        failFirstPage = true
+        val firstFailure = provider.search(provider.searchTypes.single(), "FirstFail").toList()
+        assertTrue(firstFailure.first() is SearchResult.Error)
+        assertEquals(2, notifications.size)
     }
 }

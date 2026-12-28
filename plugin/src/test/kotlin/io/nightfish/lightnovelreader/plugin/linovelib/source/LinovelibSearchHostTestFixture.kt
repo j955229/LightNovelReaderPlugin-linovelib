@@ -1,7 +1,21 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import android.content.ContextWrapper
+import io.nightfish.lightnovelreader.api.web.search.SearchResult
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withTimeout
 import java.io.File
+
+/** 模拟普通搜索逐张展示书卡，包含宿主在交付期间就读取末项 ID 的情况。 */
+internal suspend fun Flow<SearchResult>.readAllSearchPages(
+    results: MutableList<SearchResult> = mutableListOf()
+): List<SearchResult> = withTimeout(5_000) {
+    collect { result ->
+        if (result is SearchResult.MultipleBook) result.bookInformation.id
+        results += result
+    }
+    results
+}
 
 /** 只替换搜索和普通网页响应。首页推荐和在线检查仍使用真实网络。 */
 internal fun testWebDataSource(

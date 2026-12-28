@@ -62,13 +62,17 @@ class LinovelibHomeRankingHostTest {
             ),
             provider.exploreExpandedPageDataSourceMap.keys
         )
-        rows.flatMap { it.bookList }.forEach { book ->
-            assertEquals(book.title, metadata.fallbackBookInformation(book.id)?.title)
-            assertEquals(LinovelibUrls.cover(LinovelibUrls.HOST, book.id), book.coverUri.toString())
+        val expectedRows = LinovelibDataSourceConfiguration.recommendationTitles
+            .map { title -> homepageRows.first { it.title == title } }
+        rows.zip(expectedRows).forEach { (displayed, parsed) ->
+            assertEquals(parsed.books.map { it.title }, displayed.bookList.map { it.title })
+            assertEquals(parsed.books.map { it.author }, displayed.bookList.map { it.author })
+            displayed.bookList.forEach { book ->
+                assertEquals(LinovelibUrls.cover(LinovelibUrls.HOST, book.id), book.coverUri.toString())
+                assertNull(metadata.bookInformation(book.id))
+            }
         }
         val displayedIds = rows.flatMap { row -> row.bookList.map { it.id } }.toSet()
-        homepageRows.flatMap { it.books }
-            .filterNot { it.id in displayedIds }
-            .forEach { book -> assertNull(metadata.fallbackBookInformation(book.id)) }
+        assertTrue(homepageRows.flatMap { it.books }.any { it.id !in displayedIds })
     }
 }

@@ -1,6 +1,9 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import android.content.Context
+import io.nightfish.lightnovelreader.api.book.BookInformation
+import io.nightfish.lightnovelreader.api.util.Cache
+import io.nightfish.lightnovelreader.api.web.WebBookDataSource
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -8,33 +11,91 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 
 class LinovelibBookDetailsHostTest {
     @Test
-    fun unreadableSavedDetailsCannotBeOverwrittenByASummary() = runBlocking {
-        val cancelled = CancellationException("stop")
-        var reads = 0
-        val metadata = LinovelibMetadataStore {
-            when (++reads) {
-                1 -> error("Local storage unavailable")
-                2 -> throw cancelled
-                else -> null
+    fun failedRefreshDoesNotReturnOldDetailsForTheHostToCacheAgain() = runBlocking {
+        var local: BookInformation? = null
+        val reads = mutableListOf<String>()
+        val metadata = LinovelibMetadataStore { id -> local.also { reads += id } }
+        var requests = 0
+        val source = testWebDataSource(metadata, htmlLoader = {
+            when (++requests) {
+                1 -> detail("First")
+                2 -> throw IOException("Offline")
+                3 -> "<html>Invalid detail</html>"
+                else -> detail("Updated")
             }
-        }
-        metadata.rememberBooks(listOf(ParsedExploreBook("1", "Summary", "Writer", "")))
-        val source = testWebDataSource(metadata, htmlLoader = { "<html>Unavailable</html>" })
+        })
 
-        assertTrue(source.getBookInformation("1").isEmpty())
-        assertSame(cancelled, runCatching { source.getBookInformation("1") }.exceptionOrNull())
-        assertEquals("Summary", source.getBookInformation("1").title)
-        assertTrue(source.getBookInformation("2").isEmpty())
-        assertEquals(3, reads)
+        local = source.getBookInformation("1").copy()
+        assertEquals("First", local.title)
+        assertTrue(reads.isEmpty())
+        // 宿主缓存到期后重新取详情。空结果让宿主继续用本地资料，并允许下次联网。
+        repeat(2) {
+            val failed = source.getBookInformation("1")
+            assertEquals("1", failed.id)
+            assertTrue(failed.isEmpty())
+        }
+        assertTrue(reads.isEmpty())
+        assertEquals("Updated", source.getBookInformation("1").title)
+        assertEquals(4, requests)
     }
 
     @Test
-    fun ordinaryDetailsKeepLiveFirstAndBothFallbackLevels() = runBlocking {
+    fun failedDetailsReturnEmptyWithoutFallbackOrLocalStorageReads() = runBlocking {
+        val reads = mutableListOf<String>()
+        var failLocalRead = false
+        val metadata = LinovelibMetadataStore { id ->
+            reads += id
+            if (failLocalRead) error("Detail failure must not query local storage")
+            null
+        }
+        metadata.createListCard(ParsedExploreBook("1", "Summary", "Writer", ""))
+        metadata.rememberBook(LinovelibHtmlParser().parseBookInformation("2", detail("Previous")))
+        assertEquals(listOf("1"), reads)
+        failLocalRead = true
+
+        var failure: Throwable? = IOException("Offline")
+        val source = testWebDataSource(metadata, htmlLoader = {
+            failure?.let { throw it }
+            "<html>Invalid detail</html>"
+        })
+
+        for (nextFailure in listOf<Throwable?>(IOException("Offline"), null)) {
+            failure = nextFailure
+            for (bookId in listOf("1", "2")) {
+                val failed = source.getBookInformation(bookId)
+                assertEquals(bookId, failed.id)
+                assertTrue(failed.isEmpty())
+            }
+        }
+        assertEquals(listOf("1"), reads)
+        assertNull(metadata.bookInformation("1"))
+        assertEquals("Previous", metadata.bookInformation("2")?.title)
+    }
+
+    @Test
+    fun localBookSavedAfterListLookupIsProtectedOnDetailFailure() = runBlocking {
+        var local: BookInformation? = null
+        var reads = 0
+        val metadata = LinovelibMetadataStore { local.also { reads++ } }
+        val summary = ParsedExploreBook("1", "Summary", "Writer", "")
+        metadata.createListCard(summary)
+        local = LinovelibHtmlParser().parseBookInformation("1", detail("Saved")).toMutableBookInformation()
+        val source = testWebDataSource(metadata, htmlLoader = { throw IOException("Offline") })
+
+        val failed = source.getBookInformation("1")
+        assertEquals("1", failed.id)
+        assertTrue(failed.isEmpty())
+        assertEquals(1, reads)
+    }
+
+    @Test
+    fun detailsAlwaysFetchLiveAndFailDirectlyWithoutFallback() = runBlocking {
         val metadata = LinovelibMetadataStore()
-        metadata.rememberBooks(listOf(ParsedExploreBook("1", "Summary", "Writer", "")))
+        metadata.createListCard(ParsedExploreBook("1", "Summary", "Writer", ""))
         var html = "<html>Verification required</html>"
         var failure: Throwable? = null
         val requests = mutableListOf<String>()
@@ -45,44 +106,98 @@ class LinovelibBookDetailsHostTest {
             html
         }
 
-        assertEquals("Summary", source.getBookInformation("1").title)
+        val initialInvalid = source.getBookInformation("1")
+        assertEquals("1", initialInvalid.id)
+        assertTrue(initialInvalid.isEmpty())
+        assertTrue(events.isEmpty())
+
         html = detail("Fresh")
         assertEquals("Fresh", source.getBookInformation("1").title)
         assertEquals("${LinovelibUrls.HOST}/author/a.html", metadata.relatedTarget("作者：Author"))
+
         html = "<html>Verification required</html>"
-        assertEquals("Fresh", source.getBookInformation("1").title)
+        val subsequentInvalid = source.getBookInformation("1")
+        assertEquals("1", subsequentInvalid.id)
+        assertTrue(subsequentInvalid.isEmpty())
+        assertEquals("Fresh", metadata.bookInformation("1")?.title)
         assertTrue(events.isEmpty())
+
         failure = IllegalStateException("Unavailable")
-        assertEquals("Fresh", source.getBookInformation("1").title)
-        assertTrue(source.getBookInformation("2").isEmpty())
+        val failedLoaded = source.getBookInformation("1")
+        assertEquals("1", failedLoaded.id)
+        assertTrue(failedLoaded.isEmpty())
+        val failedUnknown = source.getBookInformation("2")
+        assertEquals("2", failedUnknown.id)
+        assertTrue(failedUnknown.isEmpty())
         assertEquals(5, requests.size)
         assertEquals(2, events.count { it.startsWith("BOOK_ERROR ") })
-
-        val other = source(LinovelibMetadataStore(), mutableListOf()) { html }
-        assertTrue(other.getBookInformation("1").isEmpty())
     }
 
     @Test
-    fun directSearchDefersTheDetailRequestToNavigation() = runBlocking {
-        val requests = mutableListOf<String>()
-        val events = mutableListOf<String>()
-        val source = source(LinovelibMetadataStore(), events) { url ->
-            requests += url
-            detail("Full detail")
+    fun hostCacheWrapperDoesNotCacheFailedDetailAndCachesSubsequentSuccess() = runBlocking {
+        val reads = mutableListOf<String>()
+        val metadata = LinovelibMetadataStore { id ->
+            reads += id
+            null
         }
-        val search = source.searchProvider
-        val result = search.search(search.searchTypes.single(), "1").toList().first() as SearchResult.SingleBook
-        assertEquals("1", result.bookId)
-        assertTrue(requests.isEmpty())
-        assertEquals("Full detail", source.getBookInformation(result.bookId).title)
-        assertEquals(listOf(LinovelibUrls.book(LinovelibUrls.HOST, "1")), requests)
-        assertFalse(events.any { it.contains("ERROR") })
+        var detailRequests = 0
+        val source = testWebDataSource(
+            metadata = metadata,
+            htmlLoader = {
+                when (++detailRequests) {
+                    1 -> throw IOException("Offline")
+                    2 -> """
+                        ${detail("Recovered")}
+                        <div id="bookSummary"><content>Full synopsis</content></div>
+                        <div class="book-detail-info"><span class="book-meta book-layout-inline">72.1万字</span></div>
+                        <div class="book-status">最后更新 2026-10-20</div>
+                    """.trimIndent()
+                    else -> error("Cached detail should not fetch again (request #$detailRequests)")
+                }
+            },
+            searchHtmlLoader = { url -> LinovelibHtmlResponse(url, searchPage(listOf("1"))) }
+        )
+        val cached = Class.forName("indi.dmzz_yyhyy.lightnovelreader.data.web.CacheWebBookDataSource")
+            .getConstructor(Cache::class.java, WebBookDataSource::class.java)
+            .newInstance(source.cache, source) as WebBookDataSource
+
+        val listed = cached.searchProvider
+            .search(cached.searchProvider.searchTypes.single(), "Book")
+            .toList()
+            .filterIsInstance<SearchResult.MultipleBook>()
+            .single()
+            .bookInformation
+        assertEquals("1", listed.id)
+        assertEquals(listOf("1"), reads)
+
+        val failed = cached.getBookInformation("1")
+        assertEquals("1", failed.id)
+        assertTrue(failed.isEmpty())
+        assertEquals(1, detailRequests)
+        assertEquals(listOf("1"), reads)
+
+        val loaded = cached.getBookInformation("1")
+        assertFalse(loaded.isEmpty())
+        assertEquals("1", loaded.id)
+        assertEquals("Recovered", loaded.title)
+        assertEquals("Author", loaded.author)
+        assertEquals("Full synopsis", loaded.description)
+        assertEquals(721_000, loaded.wordCount.count)
+        assertEquals("2026-10-20T00:00", loaded.lastUpdated.toString())
+        assertEquals(2, detailRequests)
+
+        val fromCache = cached.getBookInformation("1")
+        assertFalse(fromCache.isEmpty())
+        assertEquals("1", fromCache.id)
+        assertEquals("Recovered", fromCache.title)
+        assertEquals("Full synopsis", fromCache.description)
+        assertEquals(721_000, fromCache.wordCount.count)
+        assertEquals(2, detailRequests)
     }
 
     @Test
     fun detailCancellationPropagatesWithoutFallbackOrFailureLog() = runBlocking {
         val metadata = LinovelibMetadataStore()
-        metadata.rememberBooks(listOf(ParsedExploreBook("1", "Summary", "", "")))
         val cancelled = CancellationException("Cancelled")
         val events = mutableListOf<String>()
         val source = source(metadata, events) { throw cancelled }

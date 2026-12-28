@@ -46,14 +46,16 @@ class LinovelibBookDetailsTest {
     @Test
     fun `fetch propagates errors and cancellation without falling back`() = runBlocking {
         val metadata = LinovelibMetadataStore()
-        metadata.rememberBooks(listOf(ParsedExploreBook("1", "Saved", "", "")))
+        val parser = LinovelibHtmlParser()
+        val known = LinovelibBookDetails({ error("Unused") }, parser, metadata = metadata)
+            .acceptHtml("2", bookHtml("known", "2026-01-01"))
         listOf(IllegalStateException("Transport"), kotlinx.coroutines.CancellationException("Cancelled")).forEach { failure ->
-            val details = LinovelibBookDetails({ throw failure }, LinovelibHtmlParser(),
-                metadata = metadata)
+            val details = LinovelibBookDetails({ throw failure }, parser, metadata = metadata)
             assertSame(failure, runCatching { details.fetch("1") }.exceptionOrNull())
+            assertSame(failure, runCatching { details.fetch("2") }.exceptionOrNull())
         }
         assertNull(metadata.bookInformation("1"))
-        assertEquals("Saved", metadata.fallbackBookInformation("1")?.title)
+        assertEquals(known, metadata.bookInformation("2"))
     }
 
     private fun bookHtml(id: String, date: String) = """

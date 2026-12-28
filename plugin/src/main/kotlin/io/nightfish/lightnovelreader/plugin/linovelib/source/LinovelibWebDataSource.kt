@@ -2,7 +2,10 @@ package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.widget.Toast
 import io.nightfish.lightnovelreader.api.book.BookInformation
 import io.nightfish.lightnovelreader.api.book.BookVolumes
 import io.nightfish.lightnovelreader.api.book.ChapterContent
@@ -45,6 +48,14 @@ class LinovelibWebDataSource internal constructor(
         searchPrompt = searchDialog,
         searchNowMillis = SystemClock::elapsedRealtime
     )
+    private val notifyUser: (String) -> Unit = { message ->
+        runCatching {
+            val appContext = context.applicationContext ?: context
+            Handler(Looper.getMainLooper()).post {
+                runCatching { Toast.makeText(appContext, message, Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
     private val loadHtml = htmlLoader ?: httpClient::loadHtml
     private val details = LinovelibBookDetails(
         loadHtml, parser, metadata = metadata
@@ -63,7 +74,8 @@ class LinovelibWebDataSource internal constructor(
         parser,
         diagnostics,
         metadata,
-        details
+        details,
+        onPartialPageError = notifyUser
     )
     // 阅读器按 ID 分别缓存首页和详情入口，重新启用后两者可能来自不同实例。
     @Volatile internal var reenabledSource: (() -> WebBookDataSource?)? = null
@@ -80,7 +92,8 @@ class LinovelibWebDataSource internal constructor(
         reenabledPages = {
             val current = currentSource?.explorePageProvider as? ExplorePageProvider.DefaultExplorePageProvider
             current?.exploreExpandedPageDataSourceMap.orEmpty()
-        }
+        },
+        diagnostics = diagnostics
     )
     override val explorePageProvider: ExplorePageProvider get() = linovelibExplorePageProvider
     private val imageStore = LinovelibImageStore(
@@ -115,7 +128,6 @@ class LinovelibWebDataSource internal constructor(
             error.rethrowIfCancellation()
             diagnostics.error("BOOK_ERROR", error, mapOf("bookId" to id))
         }.getOrNull()?.takeUnless(BookInformation::isEmpty)
-            ?: metadata.fallbackForHost(id)
             ?: BookInformation.empty(id)
     }
 

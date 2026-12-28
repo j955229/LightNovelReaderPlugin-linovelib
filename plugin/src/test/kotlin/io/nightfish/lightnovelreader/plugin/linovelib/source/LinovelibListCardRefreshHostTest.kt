@@ -135,7 +135,7 @@ class LinovelibListCardRefreshHostTest {
         val expanded = (source.explorePageProvider as LinovelibExplorePageProvider)
             .exploreExpandedPageDataSourceMap.getValue(LinovelibExplorePageProvider.WENKU_PAGE_ID)
 
-        val searchCards = provider.search(provider.searchTypes.single(), "Book").toList().cards()
+        val searchCards = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages().cards()
         val expandedCards = expanded.getResultFlow().toList().cards()
         val cards = searchCards + expandedCards
         val coldRequests = listOf(firstSearchUrl, secondSearchUrl, expandedUrl)

@@ -666,4 +666,201 @@ class LinovelibHtmlParserTest {
         assertEquals("8", book.id)
         assertEquals("歡迎來到實力至上主義的教室", book.title)
     }
+
+    @Test
+    fun bookIdFromUrlIgnoresSearchParametersAndFragments() {
+        assertEquals("3095", parser.bookIdFromUrl("https://www.bilinovel.net/novel/3095.html"))
+        assertEquals("3095", parser.bookIdFromUrl("https://www.linovelib.com/novel/3095/catalog"))
+        assertEquals("3095", parser.bookIdFromUrl("/novel/3095/12345.html"))
+        assertEquals("3095", parser.bookIdFromUrl("/novel/3095.html?from=search#intro"))
+        assertEquals(null, parser.bookIdFromUrl("/search.html?searchkey=https://www.bilinovel.net/novel/3095.html"))
+        assertEquals(null, parser.bookIdFromUrl("/search.html#/novel/3095/catalog"))
+        assertEquals(null, parser.bookIdFromUrl("/novel/123abc"))
+        assertEquals(null, parser.bookIdFromUrl("86"))
+        assertEquals(null, parser.bookIdFromUrl("3095"))
+        assertEquals(null, parser.bookIdFromUrl(""))
+    }
+
+    @Test
+    fun parseListPageTreatsBlankAndFragmentNextLinksAsEndOfPagination() {
+        for (href in listOf("#", "#results", "", "   ")) {
+            val html = """
+                <ol class="book-ol">
+                  <li class="book-li"><a class="book-layout" href="/novel/1.html"><h4 class="book-title">Book 1</h4></a></li>
+                </ol>
+                <div id="pagelink"><a class="next" href="$href">下一页</a></div>
+            """.trimIndent()
+            val page = requireNotNull(parser.parseListPage(html))
+            assertEquals(null, page.nextPageUrl)
+        }
+    }
+
+    @Test
+    fun parseListPageInfersCompletedStatusOnlyForSameOriginTopfullUrlsAndRespectsExplicitBadges() {
+        val listHtml = """
+            <ol class="book-ol">
+              <li class="book-li"><a class="book-layout" href="/novel/1.html">
+                <h4 class="book-title">Blank Status Book</h4>
+              </a></li>
+              <li class="book-li"><a class="book-layout" href="/novel/2.html">
+                <h4 class="book-title">Explicit Ongoing Red</h4>
+                <div class="book-meta-r"><span class="tag-small-group">
+                  <em class="tag-small red">连载中</em>
+                </span></div>
+              </a></li>
+              <li class="book-li"><a class="book-layout" href="/novel/3.html">
+                <h4 class="book-title">Explicit Ongoing Gray</h4>
+                <div class="book-meta-r"><span class="tag-small-group">
+                  <em class="tag-small gray">连载中</em>
+                </span></div>
+              </a></li>
+              <li class="book-li"><a class="book-layout" href="/novel/4.html">
+                <h4 class="book-title">Explicit Complete</h4>
+                <div class="book-meta-r"><span class="tag-small-group">
+                  <em class="tag-small red">完结</em>
+                </span></div>
+              </a></li>
+            </ol>
+        """.trimIndent()
+
+        val topfullPage = requireNotNull(parser.parseListPage(listHtml, "${LinovelibUrls.HOST}/topfull/allvisit/1.html"))
+        assertEquals(listOf(true, false, false, true), topfullPage.books.map { it.isComplete })
+
+        val topfullPageWithQuery = requireNotNull(
+            parser.parseListPage(listHtml, "${LinovelibUrls.HOST}/topfull/allvisit/2.html?tab=1#list")
+        )
+        assertEquals(listOf(true, false, false, true), topfullPageWithQuery.books.map { it.isComplete })
+
+        val localHost = "http://127.0.0.1:18080"
+        val localTopfull = requireNotNull(
+            LinovelibHtmlParser(localHost).parseListPage(listHtml, "$localHost/topfull/allvisit/1.html")
+        )
+        assertEquals(listOf(true, false, false, true), localTopfull.books.map { it.isComplete })
+
+        val regularTop = requireNotNull(parser.parseListPage(listHtml, "${LinovelibUrls.HOST}/top/allvisit/1.html"))
+        assertEquals(listOf(false, false, false, true), regularTop.books.map { it.isComplete })
+
+        listOf(
+            "https://example.com/topfull/allvisit/1.html",
+            "http://www.bilinovel.net/topfull/allvisit/1.html",
+            "https://www.bilinovel.net:8443/topfull/allvisit/1.html",
+            "https://user@www.bilinovel.net/topfull/allvisit/1.html",
+            "https://www.bilinovel.net/topfull/../1.html",
+            "https://www.bilinovel.net/topfull/./1.html",
+            "https://www.bilinovel.net/topfull/%2e%2e/1.html",
+            "https://www.bilinovel.net/topfull/%2E/1.html",
+            "https://www.bilinovel.net/topfull/allvisit%2f..%2f/1.html",
+            "https://www.bilinovel.net/topfull/allvisit%5c..%5C/1.html",
+            "https://www.bilinovel.net/topfull/allvisit/",
+            "/topfull/allvisit/1.html",
+            "not a valid uri :// ["
+        ).forEach { baseUrl ->
+            val parsed = requireNotNull(parser.parseListPage(listHtml, baseUrl))
+            assertEquals(baseUrl, listOf(false, false, false, true), parsed.books.map { it.isComplete })
+        }
+    }
+
+    @Test
+    fun parseRankingRowsInfersCompletedStatusOnlyForTopfullRows() {
+        val html = """
+            <div class="category-list">
+              <a class="fl-header" href="/topfull/allvisit/1.html"><div class="fl-header-l">完本总榜</div></a>
+              <ul class="fl-content">
+                <li><a href="/novel/10.html">Completed Without Badge</a></li>
+                <li><a href="/novel/11.html">
+                  <span class="book-title">Ongoing Badge Override</span>
+                  <div class="book-meta-r"><span class="tag-small-group"><em class="tag-small red">连载中</em></span></div>
+                </a></li>
+              </ul>
+            </div>
+            <div class="category-list">
+              <div class="fl-header"><div class="fl-header-l">完本推荐</div></div>
+              <ul class="fl-content">
+                <li><a href="/novel/12.html">More Link Completed</a></li>
+                <li><a class="fl-content-li-more" href="/topfull/weekvote/1.html">更多</a></li>
+              </ul>
+            </div>
+            <div class="category-list">
+              <a class="fl-header" href="/top/allvisit/1.html"><div class="fl-header-l">总点击榜</div></a>
+              <ul class="fl-content">
+                <li><a href="/novel/13.html">Regular Ranking Book</a></li>
+              </ul>
+            </div>
+        """.trimIndent()
+
+        val rows = parser.parseRankingRows(html)
+        assertEquals(listOf("完本总榜", "完本推荐", "总点击榜"), rows.map { it.title })
+        assertEquals(listOf(true, false), rows[0].books.map { it.isComplete })
+        assertEquals(listOf(true), rows[1].books.map { it.isComplete })
+        assertEquals(listOf(false), rows[2].books.map { it.isComplete })
+
+        val localHost = "http://127.0.0.1:18080"
+        val localRows = LinovelibHtmlParser(localHost).parseRankingRows(html)
+        assertEquals("$localHost/topfull/allvisit/1.html", localRows[0].expandedUrl)
+        assertEquals(listOf(true, false), localRows[0].books.map { it.isComplete })
+        assertEquals(listOf(false), localRows[2].books.map { it.isComplete })
+    }
+
+    @Test
+    fun parseExploreRowsInfersCompletedStatusOnlyForTopfullRowsWithoutLeakingAcrossSharedTabs() {
+        val html = """
+            <section class="module">
+              <header class="module-header">
+                <h2 class="module-title">人气完本</h2>
+                <a class="module-header-btn" href="/topfull/weekvote/1.html">更多</a>
+              </header>
+              <a class="book-layout" href="/novel/1.html"><h4 class="book-title">Blank Topfull Book</h4></a>
+              <a class="book-layout" href="/novel/2.html">
+                <h4 class="book-title">Explicit Ongoing Topfull Book</h4>
+                <div class="book-meta-r"><span class="tag-small-group"><em class="tag-small red">连载中</em></span></div>
+              </a>
+            </section>
+            <section class="module">
+              <header class="module-header">
+                <div class="module-tab rank">
+                  <span class="btn-tab active">完本榜</span>
+                  <span class="btn-tab">点击榜</span>
+                </div>
+                <a class="module-header-btn" href="/topfull/allvisit/1.html">更多</a>
+              </header>
+              <div class="module-slide rank">
+                <ol class="module-slide-ol">
+                  <li><a class="module-slide-a" href="/novel/3.html"><span class="module-slide-caption">Active Tab Book</span></a></li>
+                </ol>
+                <ol class="module-slide-ol">
+                  <li><a class="module-slide-a" href="/novel/4.html"><span class="module-slide-caption">Inactive Tab Book</span></a></li>
+                </ol>
+              </div>
+            </section>
+            <section class="module">
+              <header class="module-header">
+                <h2 class="module-title">月点击榜</h2>
+                <a class="module-header-btn" href="/top/monthvisit/1.html">更多</a>
+              </header>
+              <a class="book-layout" href="/novel/5.html"><h4 class="book-title">Regular Top Book</h4></a>
+            </section>
+        """.trimIndent()
+
+        val rows = parser.parseExploreRows(html)
+        assertEquals(listOf("人气完本", "完本榜", "点击榜", "月点击榜"), rows.map { it.title })
+        assertEquals(listOf(true, false), rows[0].books.map { it.isComplete })
+        assertEquals("${LinovelibUrls.HOST}/topfull/allvisit/1.html", rows[1].expandedUrl)
+        assertEquals(listOf(true), rows[1].books.map { it.isComplete })
+        assertEquals(null, rows[2].expandedUrl)
+        assertEquals(listOf(false), rows[2].books.map { it.isComplete })
+        assertEquals(listOf(false), rows[3].books.map { it.isComplete })
+
+        val encodedTraversalHtml = """
+            <section class="module">
+              <header class="module-header">
+                <h2 class="module-title">Encoded Traversal</h2>
+                <a class="module-header-btn" href="/topfull/%2e%2e/1.html">更多</a>
+              </header>
+              <a class="book-layout" href="/novel/6.html"><h4 class="book-title">Should Not Be Complete</h4></a>
+            </section>
+        """.trimIndent()
+        val encodedRow = parser.parseExploreRows(encodedTraversalHtml).single()
+        assertEquals(null, encodedRow.expandedUrl)
+        assertEquals(listOf(false), encodedRow.books.map { it.isComplete })
+    }
 }

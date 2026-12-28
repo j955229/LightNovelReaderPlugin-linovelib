@@ -8,7 +8,7 @@ import java.util.WeakHashMap
 
 private val unknownUpdated = LinovelibDates.unknownLocalDate.atStartOfDay()
 
-/** 单个书源实例的临时数据，本地查询结果用于补全列表和保护已有详情。 */
+/** 单个书源实例的临时数据，本地查询结果用于补全列表书卡。 */
 internal class LinovelibMetadataStore(
     private val readLocalBook: (suspend (String) -> BookInformation?)? = null
 ) {
@@ -23,7 +23,6 @@ internal class LinovelibMetadataStore(
 
     private val books = linkedMapOf<String, ParsedBookInformation>()
     private val savedFields = linkedMapOf<String, CardFields?>()
-    private val summaries = linkedMapOf<String, ParsedExploreBook>()
     private val relatedTargets = linkedMapOf<String, String>()
     private val volumeCovers = linkedMapOf<String, Map<String, String>>()
     private val searchRedirects = LinovelibRecentPages<ParsedBookInformation>()
@@ -75,11 +74,6 @@ internal class LinovelibMetadataStore(
     fun takeSearchRedirect(id: String): ParsedBookInformation? =
         searchRedirects.take(id)?.takeIf { books[id] === it }
 
-    @Synchronized
-    fun rememberBooks(books: List<ParsedExploreBook>) {
-        books.forEach { summaries.remember(it.id, it) }
-    }
-
     suspend fun createListCard(book: ParsedExploreBook): MutableBookInformation {
         val card = book.toParsedBookInformation().toMutableBookInformation()
         val needsWordCount = book.wordCount == 0
@@ -113,20 +107,6 @@ internal class LinovelibMetadataStore(
 
     @Synchronized
     fun bookInformation(id: String): ParsedBookInformation? = books[id]
-
-    suspend fun fallbackForHost(id: String): BookInformation? {
-        // 首页预览只记录摘要，可能还没有像搜索卡片那样查过本地。
-        if (synchronized(this) { id in summaries }) loadSavedFields(id)
-        return fallbackBookInformation(id)?.toMutableBookInformation()
-    }
-
-    @Synchronized
-    fun fallbackBookInformation(id: String): ParsedBookInformation? {
-        books[id]?.let { return it }
-        // API 3 会缓存并写回非空结果。已有本地资料或读取失败时，让宿主保留原记录。
-        val allowSummary = readLocalBook == null || (id in savedFields && savedFields[id] == null)
-        return if (allowSummary) summaries[id]?.toParsedBookInformation() else null
-    }
 
     @Synchronized
     fun relatedTarget(displayTag: String): String? = relatedTargets[displayTag]

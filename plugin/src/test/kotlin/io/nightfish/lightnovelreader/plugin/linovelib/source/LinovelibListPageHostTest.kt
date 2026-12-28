@@ -28,11 +28,14 @@ class LinovelibListPageHostTest {
                 metadata = LinovelibMetadataStore())
             listOf(search.search(search.searchTypes.single(), "query").toList(), expanded.getResultFlow().toList()).forEach { results ->
                 assertEquals(expected, results.first().javaClass)
+                if (expected == SearchResult.MultipleBook::class.java) {
+                    val book = (results.first() as SearchResult.MultipleBook).bookInformation
+                    assertEquals("1", book.id)
+                    assertEquals("Book 1", book.title)
+                }
                 assertEquals(2, results.size)
                 assertTrue(results.last() is SearchResult.End)
             }
-            assertEquals(if (expected == SearchResult.MultipleBook::class.java) "Book 1" else null,
-                metadata.fallbackBookInformation("1")?.title)
         }
     }
 

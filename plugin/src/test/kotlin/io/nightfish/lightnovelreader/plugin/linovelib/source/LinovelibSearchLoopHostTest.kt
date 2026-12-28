@@ -3,6 +3,7 @@ package io.nightfish.lightnovelreader.plugin.linovelib.source
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,6 +12,24 @@ class LinovelibSearchLoopHostTest {
     private val host = LinovelibUrls.HOST
     private val first = LinovelibUrls.search(host, "Book")
     private val second = "$host/search/Book_2.html"
+
+    @Test
+    fun invalidNextLinkDoesNotWaitForTheUserOrCachePartialResults() = runBlocking {
+        withTimeout(2_000) {
+            for (next in listOf("https://other.invalid/2", "javascript:void(0)", "http://[")) {
+                val requested = mutableListOf<String>()
+                val provider = testWebDataSource { url ->
+                    requested += url
+                    LinovelibHtmlResponse(url, searchPage(listOf("1"), next))
+                }.searchProvider
+                repeat(2) {
+                    val results = provider.search(provider.searchTypes.single(), "Book").toList()
+                    assertCardsAndEnd(listOf("1"), results)
+                }
+                assertEquals(listOf(first, first), requested)
+            }
+        }
+    }
 
     @Test
     fun fragmentLinkBackToTheSamePageDoesNotSendAnotherRequest() = runBlocking {
@@ -41,7 +60,7 @@ class LinovelibSearchLoopHostTest {
         }.searchProvider
 
         repeat(2) {
-            val results = provider.search(provider.searchTypes.single(), "Book").toList()
+            val results = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
             assertCardsAndEnd(listOf("1", "2"), results)
         }
         assertEquals(listOf(first, second, first, second), requested)
@@ -57,7 +76,7 @@ class LinovelibSearchLoopHostTest {
         )
         val provider = testWebDataSource { url -> requested += url; pages.getValue(url) }.searchProvider
 
-        val results = provider.search(provider.searchTypes.single(), "Book").toList()
+        val results = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
 
         assertCardsAndEnd(listOf("1"), results)
         assertEquals(listOf(first, second), requested)
@@ -77,7 +96,7 @@ class LinovelibSearchLoopHostTest {
         val provider = testWebDataSource { url -> requested += url; pages.getValue(url) }.searchProvider
 
         repeat(2) {
-            val results = provider.search(provider.searchTypes.single(), "Book").toList()
+            val results = provider.search(provider.searchTypes.single(), "Book").readAllSearchPages()
             assertCardsAndEnd(listOf("1", "1", "2", "3"), results)
         }
         assertEquals(listOf(first, relativeSecond, relativeThird), requested)

@@ -5,11 +5,42 @@ import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
 /** Run against the installed host: the Maven API cannot reproduce the renamed callback type. */
 class LinovelibHostDataSourceHostTest {
+    @Test
+    fun retainedRelatedPageDeliversLoadMoreToTheReenabledSearchProvider() = runBlocking {
+        withTimeout(3_000) {
+            val original = source()
+            val oldHome = original.explorePageProvider as LinovelibExplorePageProvider
+            val id = oldHome.registerRelatedPage("作者：86")
+            val page = oldHome.exploreExpandedPageDataSourceMap.getValue(id)
+            val requests = mutableListOf<String>()
+            val replacement = testWebDataSource { url ->
+                requests += url
+                val html = if (url.endsWith("_2.html")) {
+                    searchPage(listOf("2"))
+                } else {
+                    searchPage(listOf("1"), "/search/Author_2.html")
+                }
+                LinovelibHtmlResponse(url, html)
+            }
+            original.reenabledSource = { replacement }
+            val displayed = mutableListOf<String>()
+            page.getResultFlow().collect {
+                if (it is SearchResult.MultipleBook) {
+                    displayed += it.bookInformation.id
+                    if (displayed.size == 1) page.loadMore()
+                }
+            }
+            assertEquals(listOf("1", "2"), displayed)
+            assertEquals(2, requests.size)
+        }
+    }
+
     @Test
     fun cachedSearchEntryUsesTheReenabledInstanceOnlyForTheSameSource() = runBlocking {
         val original = source()
@@ -56,6 +87,42 @@ class LinovelibHostDataSourceHostTest {
         val pages = home.exploreExpandedPageDataSourceMap
         assertEquals("旧书单", pages.getValue(oldId).title)
         assertTrue(pages.getValue(requireNotNull(route)) is LinovelibLinkedExpandedPageDataSource)
+    }
+
+    @Test
+    fun reenabledDynamicThemeOverridesOldStaticFallback() = runBlocking {
+        val oldRequests = mutableListOf<String>()
+        val newRequests = mutableListOf<String>()
+        val original = source { url ->
+            oldRequests += url
+            "<ol class=\"book-ol\"></ol>"
+        }
+        val home = original.explorePageProvider as LinovelibExplorePageProvider
+        // 旧实例无元数据时点击主题，登记了静态主题兜底。
+        val oldId = home.registerRelatedPage("推理")
+
+        val replacement = source { url ->
+            newRequests += url
+            if (url.endsWith("/novel/3095.html")) {
+                """<h1 class="book-title">Book</h1>
+                   <span class="tag-small-group"><em class="tag-small red"><a href="/wenku/goodnum_97_0_0_0_0_0_0_1_0.html">推理</a></em></span>"""
+            } else {
+                "<ol class=\"book-ol\"></ol>"
+            }
+        }
+        val current = replacement.explorePageProvider as LinovelibExplorePageProvider
+        var route: String? = null
+        val active = LinovelibHostDataSource.wrap(replacement) { tag, _ -> route = current.registerRelatedPage(tag) }
+        original.reenabledSource = { active }
+        replacement.getBookInformation("3095")
+
+        original.openRelatedPage("推理", null)
+        val pageId = requireNotNull(route)
+        assertEquals(oldId, pageId)
+        home.exploreExpandedPageDataSourceMap.getValue(pageId).getResultFlow().toList()
+
+        assertTrue(oldRequests.isEmpty())
+        assertTrue(newRequests.contains("${LinovelibUrls.HOST}/wenku/goodnum_97_0_0_0_0_0_0_1_0.html"))
     }
 
     @Test

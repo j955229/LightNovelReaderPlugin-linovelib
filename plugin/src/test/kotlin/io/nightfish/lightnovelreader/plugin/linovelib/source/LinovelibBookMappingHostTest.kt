@@ -2,19 +2,20 @@ package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import android.net.Uri
 import io.nightfish.lightnovelreader.api.book.BookInformation
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LinovelibBookMappingHostTest {
     @Test
-    fun searchAndFallbackSummariesUseTheSameAuthorTagAndUnknownDate() {
+    fun listCardsAndMappedSummariesUseTheSameAuthorTagAndUnknownDate() = runBlocking {
         val summary = ParsedExploreBook("1", "Title", "Author", "https://example.com/cover.jpg")
-        val metadata = LinovelibMetadataStore().apply { rememberBooks(listOf(summary)) }
-        val search: BookInformation = summary.toParsedBookInformation().toMutableBookInformation()
-        val fallback: BookInformation = metadata.fallbackBookInformation("1")!!.toMutableBookInformation()
+        val metadata = LinovelibMetadataStore()
+        val mapped: BookInformation = summary.toParsedBookInformation().toMutableBookInformation()
+        val card: BookInformation = metadata.createListCard(summary)
 
-        listOf(search, fallback).forEach { book ->
+        listOf(mapped, card).forEach { book ->
             assertEquals("1", book.id)
             assertEquals("Title", book.title)
             assertEquals("Author", book.author)

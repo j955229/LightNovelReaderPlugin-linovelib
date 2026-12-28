@@ -1,6 +1,6 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
-import io.nightfish.lightnovelreader.api.book.BookInformation
+import io.nightfish.lightnovelreader.api.explore.ExploreBooksRow
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
@@ -10,46 +10,45 @@ import org.junit.Test
 
 class LinovelibMetadataFlowHostTest {
     @Test
-    fun wenkuKeepsEmptyDisplayRowAndExpandedEntry() = runBlocking {
+    fun wenkuKeepsTheExpandedEntryForAValidEmptyListButNotForInvalidPages() = runBlocking {
+        val emptyListRow = ExploreBooksRow(
+            title = "全部轻小说",
+            bookList = emptyList(),
+            expandable = true,
+            expandedPageDataSourceId = LinovelibExplorePageProvider.WENKU_PAGE_ID
+        )
+        val retryHint = ExploreBooksRow("加载失败，请下拉刷新", emptyList())
         listOf(
-            """<ol class="book-ol"></ol>""",
-            "<html>Access denied</html>",
-            """<ol class="book-ol"><li class="book-li">Invalid book</li></ol>"""
-        ).forEach { html ->
+            """<ol class="book-ol"></ol>""" to emptyListRow,
+            "<html>Access denied</html>" to retryHint,
+            """<ol class="book-ol"><li class="book-li">Invalid book</li></ol>""" to retryHint
+        ).forEach { (html, expectedRow) ->
             val provider = exploreProvider(html, LinovelibMetadataStore())
             val emissions = provider.exploreTapPageDataSourceMap.values.single { it.title == "文库" }
                 .getRowsFlow().toList()
             assertTrue(emissions.first().isEmpty())
-            val row = emissions.last().single()
-            assertEquals("全部轻小说", row.title)
-            assertTrue(row.bookList.isEmpty())
-            assertTrue(row.expandable)
-            assertNotNull(provider.exploreExpandedPageDataSourceMap[row.expandedPageDataSourceId])
+            assertEquals(expectedRow, emissions.last().single())
         }
     }
 
     @Test
-    fun wenkuPreviewRecordsOnlyDisplayedSummariesWithoutHiddenBooksEvictingThem() = runBlocking {
+    fun wenkuPreviewDisplaysOnlyFirstTwelveBooksWithMetadata() = runBlocking {
         val links = (1..300).joinToString("") { row(it) }
         val metadata = LinovelibMetadataStore()
         val provider = exploreProvider(exploreHtml("文库", links), metadata)
         val emissions = provider.exploreTapPageDataSourceMap.values.single { it.title == "文库" }
             .getRowsFlow().toList()
         assertTrue(emissions.first().isEmpty())
-        assertEquals((1..12).map(Int::toString), emissions.last().single().bookList.map { it.id })
+        val books = emissions.last().single().bookList
+        assertEquals((1..12).map(Int::toString), books.map { it.id })
+        assertEquals((1..12).map { "Book $it" }, books.map { it.title })
+        assertEquals(List(12) { "Writer" }, books.map { it.author })
         assertEquals(
             (1..12).map { LinovelibUrls.cover(LinovelibUrls.HOST, "$it") },
-            emissions.last().single().bookList.map { it.coverUri.toString() }
+            books.map { it.coverUri.toString() }
         )
-        (1..12).forEach { id ->
-            val fallback: BookInformation = metadata.fallbackBookInformation("$id")!!.toMutableBookInformation()
-            assertEquals("Book $id", fallback.title)
-            assertEquals(listOf("作者：Writer"), fallback.tags)
-            assertEquals(LinovelibUrls.cover(LinovelibUrls.HOST, "$id"), fallback.coverUri.toString())
-            assertEquals("0001-01-01T00:00", fallback.lastUpdated.toString())
-        }
-        (13..300).forEach { id ->
-            assertNull("Wenku must not record hidden book $id", metadata.fallbackBookInformation("$id"))
+        (1..300).forEach { id ->
+            assertNull(metadata.bookInformation("$id"))
         }
     }
 
@@ -60,14 +59,16 @@ class LinovelibMetadataFlowHostTest {
         val emissions = provider.exploreTapPageDataSourceMap.values.single { it.title == "推荐" }
             .getRowsFlow().toList()
 
-        assertTrue(emissions.isNotEmpty())
-        assertTrue(emissions.all { it.isEmpty() })
-        (1..13).forEach { id -> assertNull(metadata.fallbackBookInformation("$id")) }
+        assertTrue(emissions.first().isEmpty())
+        val hint = emissions.last().single()
+        assertEquals("加载失败，请下拉刷新", hint.title)
+        assertTrue(hint.bookList.isEmpty())
+        assertTrue(!hint.expandable)
         assertEquals(setOf(LinovelibExplorePageProvider.WENKU_PAGE_ID), provider.exploreExpandedPageDataSourceMap.keys)
     }
 
     @Test
-    fun rankingKeepsAllSourceRowsAndBooksWhenRecordingSummariesAndRegisteringPages() = runBlocking {
+    fun rankingKeepsAllSourceRowsAndBooksAndRegistersExpandedPages() = runBlocking {
         val title = "排行"
         val metadata = LinovelibMetadataStore()
         // Invalid source rows still have no displayable books or expanded entries.
@@ -89,11 +90,12 @@ class LinovelibMetadataFlowHostTest {
             val ids = (1..13).map { "${(index + 1) * 100 + it}" }
             val pageId = "linovelib-list-/top/row${index + 1}/1.html"
             assertEquals(ids, displayed.bookList.map { it.id })
+            assertEquals(ids.map { "Book $it" }, displayed.bookList.map { it.title })
+            assertEquals(List(ids.size) { "Writer" }, displayed.bookList.map { it.author })
             assertTrue(displayed.expandable)
             assertEquals(pageId, displayed.expandedPageDataSourceId)
-            ids.forEach { id -> assertEquals("Book $id", metadata.fallbackBookInformation(id)?.title) }
         }
-        assertNull(metadata.fallbackBookInformation("999"))
+        assertTrue(rows.flatMap { it.bookList }.none { it.id == "999" })
         val visiblePageIds = (1..9).map { "linovelib-list-/top/row$it/1.html" }.toSet()
         assertEquals(
             visiblePageIds + LinovelibExplorePageProvider.WENKU_PAGE_ID,
@@ -102,31 +104,19 @@ class LinovelibMetadataFlowHostTest {
     }
 
     @Test
-    fun hiddenWenkuBooksNeitherReplaceExistingSummariesNorRefreshTheirRetention() = runBlocking {
-        val metadata = LinovelibMetadataStore()
-        metadata.rememberBooks(listOf(ParsedExploreBook("13", "Original summary", "Original author", "")))
-        metadata.rememberBooks((1_000..1_242).map { ParsedExploreBook("$it", "Existing $it", "", "") })
-        val provider = exploreProvider(exploreHtml("文库", (1..13).joinToString("") { row(it) }), metadata)
-        provider.exploreTapPageDataSourceMap.values.single { it.title == "文库" }.getRowsFlow().toList()
-
-        assertEquals("Original summary", metadata.fallbackBookInformation("13")?.title)
-        // The 12 visible books fill the 256-entry index. The hidden book remains its oldest write.
-        metadata.rememberBooks(listOf(ParsedExploreBook("2000", "Next summary", "", "")))
-        assertNull("Wenku must not refresh the hidden summary", metadata.fallbackBookInformation("13"))
-        assertNotNull(metadata.fallbackBookInformation("1000"))
-    }
-
-    @Test
-    fun searchesRememberListSummariesWithoutRequestingDetails() = runBlocking {
+    fun searchesEmitListCardsWithoutRequestingDetails() = runBlocking {
         val metadata = LinovelibMetadataStore()
         val provider = testWebDataSource(metadata) { LinovelibHtmlResponse(it, row(1) + row(2)) }.searchProvider
         val results = provider.search(provider.searchTypes.single(), "query").toList()
+        val cards = results.filterIsInstance<SearchResult.MultipleBook>().map { it.bookInformation }
 
-        assertEquals(listOf("Book 1", "Book 2"), results.filterIsInstance<SearchResult.MultipleBook>()
-            .map { it.bookInformation.title })
-        assertEquals("Book 1", metadata.fallbackBookInformation("1")?.title)
-        assertEquals("Book 2", metadata.fallbackBookInformation("2")?.title)
+        assertEquals(listOf("1", "2"), cards.map { it.id })
+        assertEquals(listOf("Book 1", "Book 2"), cards.map { it.title })
+        assertEquals(listOf("Writer", "Writer"), cards.map { it.author })
+        assertEquals(listOf(listOf("作者：Writer"), listOf("作者：Writer")), cards.map { it.tags })
+        assertTrue(results.last() is SearchResult.End)
         assertNull(metadata.bookInformation("1"))
+        assertNull(metadata.bookInformation("2"))
     }
 
     @Test

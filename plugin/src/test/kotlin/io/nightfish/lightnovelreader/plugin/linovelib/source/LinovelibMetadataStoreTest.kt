@@ -20,39 +20,28 @@ class LinovelibMetadataStoreTest {
     fun `each index evicts the oldest write at 257 entries and reads do not refresh it`() {
         fun remember(id: Int) {
             metadata.rememberBook(book(id).copy(relatedLinks = mapOf("Tag$id" to "/tag/$id")))
-            metadata.rememberBooks(listOf(summary(id)))
         }
         (1..256).forEach(::remember)
         assertNotNull(metadata.bookInformation("1"))
-        assertNotNull(metadata.fallbackBookInformation("1"))
         assertEquals("/tag/1", metadata.relatedTarget("Tag1"))
         remember(2)
         remember(257)
 
         assertNull(metadata.bookInformation("1"))
-        assertNull(metadata.fallbackBookInformation("1"))
         assertNull(metadata.relatedTarget("Tag1"))
         listOf(2, 3, 256, 257).forEach { id ->
             assertNotNull(metadata.bookInformation("$id"))
-            assertNotNull(metadata.fallbackBookInformation("$id"))
             assertEquals("/tag/$id", metadata.relatedTarget("Tag$id"))
         }
-        // Exercise summary retention separately from the preferred detail index.
-        (258..513).forEach { metadata.rememberBook(book(it)) }
-        assertEquals(summary(2).toParsedBookInformation(), metadata.fallbackBookInformation("2"))
-        assertEquals(summary(3).toParsedBookInformation(), metadata.fallbackBookInformation("3"))
     }
 
     @Test
-    fun `fallback prefers details then summaries and indices expire independently`() {
-        metadata.rememberBooks(listOf(summary(1)))
+    fun `books and related targets expire independently`() {
         metadata.rememberBook(book(1).copy(title = "Full title", relatedLinks = mapOf("Tag" to "/known")))
-        assertEquals("Full title", metadata.fallbackBookInformation("1")?.title)
-        (2..257).forEach { metadata.rememberBook(book(it)) }
-        assertEquals(summary(1).toParsedBookInformation(), metadata.fallbackBookInformation("1"))
+        assertEquals("Full title", metadata.bookInformation("1")?.title)
         assertEquals("/known", metadata.relatedTarget("Tag"))
-        (2..257).forEach { metadata.rememberBooks(listOf(summary(it))) }
-        assertNull(metadata.fallbackBookInformation("1"))
+        (2..257).forEach { metadata.rememberBook(book(it)) }
+        assertNull(metadata.bookInformation("1"))
         assertEquals("/known", metadata.relatedTarget("Tag"))
     }
 
@@ -72,16 +61,14 @@ class LinovelibMetadataStoreTest {
     }
 
     @Test
-    fun `stored details and summaries belong to one source`() {
+    fun `stored details and related targets belong to one source`() {
         metadata.rememberBook(book(1).copy(tags = listOf("Tag"), relatedLinks = mapOf("Tag" to "/original")))
-        metadata.rememberBooks(listOf(summary(2)))
 
         assertEquals(listOf("Tag"), metadata.bookInformation("1")?.tags)
         assertEquals(mapOf("Tag" to "/original"), metadata.bookInformation("1")?.relatedLinks)
         assertEquals("/original", metadata.relatedTarget("Tag"))
         val otherSource = LinovelibMetadataStore()
         assertNull(otherSource.bookInformation("1"))
-        assertNull(otherSource.fallbackBookInformation("2"))
         assertNull(otherSource.relatedTarget("Tag"))
     }
 
@@ -91,16 +78,12 @@ class LinovelibMetadataStoreTest {
         try {
             executor.invokeAll((1..600).map { id -> Callable {
                 metadata.rememberBook(book(id).copy(relatedLinks = mapOf("Tag$id" to "/tag/$id")))
-                metadata.rememberBooks(listOf(summary(id)))
                 metadata.bookInformation("$id")?.let { assertEquals("$id", it.id) }
-                metadata.fallbackBookInformation("$id")?.let { assertEquals("$id", it.id) }
             } }).forEach { it.get() }
             val retainedDetails = (1..600).filter { metadata.bookInformation("$it") != null }
             val retainedLinks = (1..600).filter { metadata.relatedTarget("Tag$it") != null }
             assertEquals(256, retainedDetails.size)
             assertEquals(retainedDetails, retainedLinks)
-            (601..856).forEach { metadata.rememberBook(book(it)) }
-            assertEquals(256, (1..600).count { metadata.fallbackBookInformation("$it") != null })
         } finally {
             executor.shutdownNow()
         }
