@@ -1,106 +1,92 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import java.util.concurrent.atomic.AtomicLong
+import java.util.ArrayDeque
 import kotlin.time.TimeSource
 
 internal class LinovelibRequestCoordinator(
-    private val minimumRequestIntervalMillis: Long = LinovelibRequestPolicy.minimumRequestIntervalMillis,
+    private val refillIntervalMillis: Long = LinovelibRequestPolicy.refillIntervalMillis,
+    private val waitForWindow: suspend (Long) -> Unit = { delay(it) },
+    val maxWaitMillis: Long = LinovelibRequestPolicy.maxCooldownWaitMillis,
     private val clock: () -> Long = TimeSource.Monotonic.markNow().let { start ->
         { start.elapsedNow().inWholeMilliseconds }
     }
 ) {
-    private val nextTicket = AtomicLong(0L)
-    private val servingTicket = AtomicLong(0L)
-    private val cancelledTickets = mutableSetOf<Long>()
-    private val ticketLock = Any()
+    init {
+        require(maxWaitMillis >= 0L) { "maxWaitMillis must be non-negative" }
+    }
+
+    private val queue = ArrayDeque<CompletableDeferred<Unit>>()
     private val stateLock = Any()
-    private var lastRequestStartedAtMillis: Long? = null
+    // 按毫秒累计，保留不足一个令牌的余额。零间隔的内部队列只排队和检查冷却。
+    private val maxCreditMillis = refillIntervalMillis * LinovelibRequestPolicy.requestCapacity
+    private var creditMillis = maxCreditMillis
+    private var lastRefillMillis = 0L
     private var blockedUntilMillis = 0L
 
-    suspend fun <T> execute(
-        cooldownAfter: (Result<T>) -> Long? = { null },
-        block: suspend () -> T
-    ): T {
-        acquireRequestSlot()
+    suspend fun <T> execute(block: suspend () -> T): T {
+        val slot = CompletableDeferred<Unit>()
+        val first = synchronized(queue) {
+            queue.addLast(slot)
+            queue.size == 1
+        }
         try {
+            if (!first) slot.await()
             awaitRequestWindow()
-            val result = runCatching { block() }
-            cooldownAfter(result)?.let(::scheduleCooldown)
-            return result.getOrThrow()
+            return block()
         } finally {
-            releaseRequestSlot()
+            releaseRequestSlot(slot)
         }
     }
 
     fun scheduleCooldown(delayMillis: Long) {
         if (delayMillis <= 0L) return
+        val cappedDelay = delayMillis.coerceAtMost(LinovelibRequestPolicy.maxCooldownProtectionMillis)
         synchronized(stateLock) {
             val now = clock()
-            val deadline = now + delayMillis.coerceAtMost(Long.MAX_VALUE - now)
+            val deadline = if (now > Long.MAX_VALUE - cappedDelay) Long.MAX_VALUE else now + cappedDelay
             blockedUntilMillis = maxOf(blockedUntilMillis, deadline)
         }
     }
 
-    private suspend fun acquireRequestSlot() {
-        val ticket = nextTicket.getAndIncrement()
-        var acquired = false
-        try {
-            while (servingTicket.get() != ticket) delay(REQUEST_SLOT_POLL_MILLIS)
-            currentCoroutineContext().ensureActive()
-            acquired = true
-        } finally {
-            if (!acquired) cancelTicket(ticket)
+    private fun releaseRequestSlot(slot: CompletableDeferred<Unit>) {
+        val next = synchronized(queue) {
+            // 尚未轮到的请求取消时只移除自己。已到队首的请求即使在唤醒时取消，也要交接。
+            if (queue.peekFirst() !== slot) {
+                queue.remove(slot)
+                return
+            }
+            queue.removeFirst()
+            queue.peekFirst()
         }
-    }
-
-    private fun releaseRequestSlot() = synchronized(ticketLock) {
-        servingTicket.incrementAndGet()
-        skipCancelledTickets()
-    }
-
-    private fun cancelTicket(ticket: Long) = synchronized(ticketLock) {
-        cancelledTickets += ticket
-        skipCancelledTickets()
-    }
-
-    private fun skipCancelledTickets() {
-        while (cancelledTickets.remove(servingTicket.get())) servingTicket.incrementAndGet()
+        // 唤醒可能立即恢复下一条协程，在锁外执行。
+        next?.complete(Unit)
     }
 
     private suspend fun awaitRequestWindow() {
+        val context = currentCoroutineContext()
         while (true) {
-            val waitMillis = synchronized(stateLock) { requestWaitMillis(clock()) }
-            if (waitMillis > 0L) {
-                delay(waitMillis)
-                continue
-            }
-            currentCoroutineContext().ensureActive()
-            val reserved = synchronized(stateLock) {
-                val startedAt = clock()
-                if (requestWaitMillis(startedAt) > 0L) {
-                    false
-                } else {
-                    blockedUntilMillis = 0L
-                    lastRequestStartedAtMillis = startedAt
-                    true
+            val waitMillis = synchronized(stateLock) {
+                context.ensureActive()
+                val now = clock()
+                val cooldownRemaining = blockedUntilMillis - now
+                if (cooldownRemaining > maxWaitMillis) {
+                    throw LinovelibCooldownActiveException(cooldownRemaining)
                 }
+                creditMillis += (now - lastRefillMillis).coerceIn(0L, maxCreditMillis - creditMillis)
+                lastRefillMillis = now
+                val wait = maxOf(refillIntervalMillis - creditMillis, cooldownRemaining)
+                if (wait <= 0L) {
+                    creditMillis -= refillIntervalMillis
+                    blockedUntilMillis = 0L
+                    return
+                }
+                wait
             }
-            if (reserved) return
+            waitForWindow(waitMillis)
         }
-    }
-
-    private fun requestWaitMillis(now: Long): Long {
-        val intervalDelay = lastRequestStartedAtMillis?.let {
-            LinovelibRequestPolicy.requestDelayMillis(it, now, minimumRequestIntervalMillis)
-        } ?: 0L
-        val cooldownDelay = blockedUntilMillis - now
-        return maxOf(intervalDelay, cooldownDelay)
-    }
-
-    private companion object {
-        const val REQUEST_SLOT_POLL_MILLIS = 25L
     }
 }

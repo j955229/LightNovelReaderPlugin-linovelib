@@ -50,6 +50,20 @@ internal class LinovelibHttpTestSite(handler: (HttpExchange) -> Unit) : Closeabl
     override fun close() = server.stop(0)
 }
 
+// 保留正式请求额度，用同一只时钟观察重试、冷却和下一页的实际发出顺序。
+internal fun clientWithVirtualClock(
+    host: String,
+    time: AtomicLong,
+    prompt: LinovelibSearchPrompt? = null
+) = LinovelibHttpClient(
+    host = host,
+    diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
+    searchPrompt = prompt,
+    requestCoordinator = LinovelibRequestCoordinator(
+        waitForWindow = { time.addAndGet(it) }, clock = time::get
+    )
+)
+
 internal fun HttpExchange.respond(status: Int, body: String = "Response", contentType: String = "text/html; charset=UTF-8") {
     responseHeaders.add("Content-Type", contentType)
     val bytes = body.toByteArray()

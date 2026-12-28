@@ -1,6 +1,5 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
-import org.jsoup.Connection
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.HttpCookie
@@ -23,7 +22,13 @@ internal sealed interface SearchAnswer {
 
 internal class SearchVerificationCancelled : Exception()
 
-internal class SearchRequest(
+internal enum class VerificationRequestKind {
+    SEARCH,
+    READER
+}
+
+internal class VerificationRequest(
+    val kind: VerificationRequestKind,
     val url: String,
     val referrer: String,
     val cookies: () -> Map<String, String>,
@@ -36,11 +41,11 @@ internal class LinovelibSearchSession(
     private val host: String,
     private val prompt: LinovelibSearchPrompt?,
     private val nowMillis: () -> Long,
-    private val request: suspend (SearchRequest) -> LinovelibHttpResponse
+    private val request: suspend (VerificationRequest) -> LinovelibHttpResponse
 ) {
     private val origin = URI(host)
     private val parser = LinovelibHtmlParser(host)
-    private val searches = LinovelibRequestCoordinator(minimumRequestIntervalMillis = 0)
+    private val searches = LinovelibRequestCoordinator(refillIntervalMillis = 0)
     private class Verification(val value: String, val expiresAt: Long)
     private var verified: Verification? = null
 
@@ -87,7 +92,7 @@ internal class LinovelibSearchSession(
         var imageUrl = original
         while (true) {
             val image = session.send(imageUrl, page.toString(), image = true).raw
-            require(image.statusCode() == 200 && image.contentType()?.startsWith("image/", ignoreCase = true) == true)
+            require(image.statusCode == 200 && image.contentType?.startsWith("image/", ignoreCase = true) == true)
             when (val answer = prompt.ask(image.bodyAsBytes(), retry)) {
                 SearchAnswer.Cancel -> throw SearchVerificationCancelled()
                 SearchAnswer.Refresh -> {
@@ -109,15 +114,15 @@ internal class LinovelibSearchSession(
         var response = session.send(page, if (form == null) "$host/" else page.toString(), form)
         // 跳转前检查目标站点。即使服务器要求保留 POST，也不重复发送用户输入。
         var redirects = 0
-        while (response.raw.statusCode() in 300..399) {
+        while (response.raw.statusCode in 300..399) {
             val current = response.raw
             val location = current.header("Location") ?: break
             require(++redirects <= 5) { "Too many search redirects" }
-            if (current.method() == Connection.Method.POST) require(current.statusCode() in 301..303)
-            val target = trusted(current.url().toURI().resolve(location))
+            if (current.method == LinovelibHttpMethod.POST) require(current.statusCode in 301..303)
+            val target = trusted(current.url.toURI().resolve(location))
             response = session.send(target, "$host/")
         }
-        return LinovelibHtmlResponse(response.raw.url().toString(), response.html)
+        return LinovelibHtmlResponse(response.raw.url.toString(), response.html)
     }
 
     private fun trusted(uri: URI): URI {
@@ -158,8 +163,10 @@ internal class LinovelibSearchSession(
         suspend fun send(
             uri: URI, referrer: String, form: Map<String, String>? = null, image: Boolean = false
         ): LinovelibHttpResponse {
-            val response = request(SearchRequest(uri.toString(), referrer, ::cookies, form, image))
-            temporary.putAll(response.raw.cookies().filterKeys { it != COOKIE })
+            val response = request(
+                VerificationRequest(VerificationRequestKind.SEARCH, uri.toString(), referrer, ::cookies, form, image)
+            )
+            response.raw.applyCookiesTo(temporary, exclude = COOKIE)
             for (header in response.raw.headers("Set-Cookie")) {
                 if (header.substringBefore('=').trim() != COOKIE) continue
                 verification = parseVerification(header)

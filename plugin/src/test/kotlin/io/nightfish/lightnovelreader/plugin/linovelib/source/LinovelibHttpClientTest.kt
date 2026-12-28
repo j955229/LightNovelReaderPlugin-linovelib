@@ -166,7 +166,7 @@ class LinovelibHttpClientTest {
             val client = LinovelibHttpClient(
                 host = site.host,
                 diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
-                requestCoordinator = LinovelibRequestCoordinator(minimumRequestIntervalMillis = 0)
+                requestCoordinator = LinovelibRequestCoordinator(refillIntervalMillis = 0)
             )
             assertEquals("Available", client.loadHtml(site.host))
 

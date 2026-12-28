@@ -14,8 +14,10 @@
 | --- | --- | --- |
 | [LinovelibPlugin](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/LinovelibPlugin.kt) | 插件生命周期、数据源注册与注销，接入 TW 迁入控制器 | 插件实例 |
 | [LinovelibHostDataSource](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibHostDataSource.kt) | 按真实宿主接口分发标签回调，其余调用原样委托 | 同一数据源的动态代理 |
-| [LinovelibWebDataSource](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibWebDataSource.kt) | 装配组件，适配宿主接口，编排正文加载 | 数据源实例的宿主 Cache、加载检查任务 |
-| [LinovelibHttpClient](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibHttpClient.kt) | 网页和验证码图片请求、重试和可用性检查 | 一个数据源的 HTTP 会话 |
+| [LinovelibWebDataSource](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibWebDataSource.kt) | 装配组件，适配宿主接口，构建正文组件 | 数据源实例的宿主 Cache、加载检查任务 |
+| [LinovelibChapterLoader](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibChapterLoader.kt) | 校验分页、补取残缺页、续取中断的章节 | 每个数据源独立保留最近 30 秒内最多 8 章的进度 |
+| [LinovelibParagraphOrderRules](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibParagraphOrderRules.kt) / [LinovelibParagraphOrder](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibParagraphOrder.kt) | 校验并同步原站 `JIEQI_READER_RULES` 段落排序参数，还原正文顺序；脚本残缺不缓存、不兼容规则内存缓存 60 秒，提示按活跃 Toast 与 `(owner, chapter)` 去重 | 源内内存缓存、在途请求合并与本地 `linovelib/paragraph-order-rules.tsv`（最多 8 条已支持规则） |
+| [LinovelibHttpClient](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibHttpClient.kt) | 网页、规则脚本和验证码图片请求、重试和可用性检查 | 一个数据源的 HTTP 会话 |
 | [LinovelibSearchSession](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchSession.kt) | 处理站点验证表单、搜索 Cookie 和同站跳转 | 一个数据源的搜索会话 |
 | [LinovelibSearchDialog](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchDialog.kt) | 展示原站图片，接收用户输入、换图或取消 | 插件监听当前阅读器窗口，卸载时注销 |
 | [LinovelibSearchProvider](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchProvider.kt) | 识别搜索输入，逐页输出列表摘要 | 单次搜索的分页状态 |
@@ -32,9 +34,15 @@
 
 同一数据源内，相同图片 URL 的并发调用共享一次文件读取或下载。下载方负责验证图片和原子落盘，等待方复用已保存的文件。失败后允许再次加载，下载方取消时仍在等待的调用可以接管。磁盘缓存继续使用 URL 的 SHA-256 作为文件名。
 
+每次处理章节插图时，按原文顺序去重并在单章批次内使用最多 4 个并发任务取图；多页章节会在继续拉取后续网页的同时，通过同一有界并发池预取前面已解析页面的插图。一个任务完成或处理单图失败后立即领取下一张，全部结束后按原文位置替换地址，重复引用的图片仍在各自位置显示。单图首轮尝试采用较短的连接/读取超时与总耗时预算（5s / 8s / 12s，末轮放宽为 8s / 12s / 30s，不含图床冷却等待），以尽快切断慢流连接并重试。并发上限只适用于本次调用，图片仍须遵守下述图床冷却。
+
+在等响应头或读图片时取消，下载方会在 IO 线程调用 `disconnect()`，取章协程可以先退出。读取每段数据前都检查取消，取消后不重试，也不再领取下一张。已保存的有效文件可继续使用，未完成的图下次从头下载。
+
 插图响应声明的长度超过 15 MiB 时，插件在读取正文前结束下载。读取过程中发现超限时也立即结束，这两种情况都跳过本次自动重试。发现重定向循环或超过跳转上限时同样结束本次下载。
 
-图片下载收到 HTTP 429 时，按响应域名共享 `Retry-After` 冷却。响应头支持秒数或 HTTP 日期，无法读取时沿用 429 的退避值。每次新请求、重试和同协议重定向都在发送前检查目标域名。已发出的请求正常结束，冷却按仍有效的最长等待时间计算，最后一次尝试收到 429 也会更新冷却。
+每张图最多尝试 2 次。图片下载收到 HTTP 429 或 503 时，按实际响应域名共享 `Retry-After` 冷却。有效值可以是秒数或 HTTP 日期（HTTP 日期优先按响应 `Date` 头校准，减轻本机时钟偏移影响），明确给出 0 时不再额外等半秒。冷却时长上限为 1 小时（保护窗口）；若需要等待超过 30 秒，直接以 `LinovelibCooldownActiveException` 快速失败而不阻塞交互。429 缺少有效指令或域名解析失败时结束本次下载。其他允许重试的错误（包括没有有效指令的 503）只让本图等 500 毫秒，不影响同域名的其他图片。
+
+新请求、重试和同协议重定向在发送前检查目标域名。已发出的请求正常结束。冷却保留最晚截止时间，最后一次失败也会登记有效的等待指令。取消一张图的下载不会清除其他请求应遵守的冷却。图片冷却与网页请求队列独立，章节仍需等图片处理结束后交付。
 
 ## 分页会话
 
@@ -50,17 +58,21 @@ Map getter 的成本是 O(已登记定义数)，只创建轻量对象，不启�
 
 同一展开页实例只有一个当前订阅者。页面之间互相隔离，收集级状态用于切换筛选和取消交接。无直链的关联搜索用宿主的 `ExploreExpandedPageDataSource` 接口转发翻页通知。即使重新启用后搜索入口与原页面来自不同插件类加载器，也无需互相转换插件内部类型。
 
-普通搜索没有 `loadMore()`。当下一页链接有效且未访问过时，`LastSearchCard` 在宿主首次读取本页末张书卡的 ID 时通知搜索协程继续取页。其余属性委托给原书卡，详情刷新仍然生效。等待时不占用搜索会话或 HTTP 队列。
+普通搜索没有 `loadMore()`。当下一页链接有效且未访问过时，`LastSearchCard` 在宿主首次读取本页末张书卡的 ID 时通知搜索协程继续取页。其余属性委托给原书卡，详情刷新仍然生效。等待时不占用搜索会话或 HTTP 队列。详见 [分页由谁触发](request-scheduling.md#分页由谁触发)。
 
 上述历史宿主的展开页下拉刷新调用 `ExploreViewModel.refresh()`，只重新检查离线状态，没有调用结果重收集；筛选回调才调用 `ExpandedPageViewModel.loadBookResult()`。当前插件的分页重构没有扩展宿主刷新行为，不能以页面隔离或分页测试通过推定下拉刷新已修复。其他宿主发行版需按实际调用链和设备行为核对。
 
 ## HTTP 会话与离线状态
 
-`LinovelibHttpClient` 提供普通页面、章节、关键词搜索和首页探活入口。章节与搜索返回最终 URL 和 HTML。`LinovelibSearchProvider` 将所有非空输入（包括纯数字和网址）作为关键词搜索。只有原站响应的最终地址指向书籍详情时，才按详情页处理。列表页识别由 Parser 统一处理。
+`LinovelibHttpClient` 提供普通页面、章节、关键词搜索和首页探活入口，底层采用可取消的三阶段 `HttpURLConnection` 传输：单次尝试总预算 12 秒，连接/发送请求体、等待响应头（上限 6 秒）与读取解压响应体分阶段受控；协程取消或超时立即在 IO 线程调用 `disconnect()`。普通页面在单次尝试内显式跟随同源安全重定向（最多 5 跳，拒绝降级、跨站、循环及空 `Location`），支持 `gzip` 解压并限制响应体上限（网页 2 MiB、验证码图片 256 KiB）。章节与搜索返回最终 URL 和 HTML。`LinovelibSearchProvider` 将所有非空输入（包括纯数字和网址）作为关键词搜索。只有原站响应的最终地址指向书籍详情时，才按详情页处理。列表页识别由 Parser 统一处理。
 
-[RequestPolicy](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibRequestPolicy.kt) 定义重试和退避，[RequestCoordinator](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibRequestCoordinator.kt) 负责串行请求、间隔、冷却和取消释放。协调单位是一次 HTTP 请求尝试；普通请求的 Cookie 合并、连接执行与写回都在该执行区间内，避免并发请求丢失或覆盖会话 Cookie。
+[RequestPolicy](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibRequestPolicy.kt) 定义令牌容量、补充周期、重试条件和服务器等待时间的解析规则。[RequestCoordinator](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibRequestCoordinator.kt) 按排队顺序串行放行，同一客户端的前后台网页请求共用最多 3 个令牌，每秒补 1 个。每次发送消耗 1 个令牌，重试也计入。补充令牌与服务器要求的等待同时进行，两项条件都满足后才发送请求。普通请求的 Cookie 合并、连接执行与写回都在该执行区间内，避免并发请求丢失或覆盖会话 Cookie。
 
-网页请求收到 429 或 503 时，合法的 `Retry-After` 支持秒数和 HTTP 日期。等待使用单调时钟，按响应指定的时间执行，最后一次失败收到的等待时间也适用于后续网页请求。响应头缺失或无效时，继续使用原有退避规则。
+协调器用 `CompletableDeferred` 通知下一位，只有队首检查令牌和冷却。等待者退出时按当前队列位置决定是否交接，规则见[放行顺序与失败处理](request-scheduling.md#放行顺序与失败处理)。网页请求和零间隔的搜索会话各自使用同一套排队实现。
+
+搜索 GET 最多尝试 2 次，其他网页最多 3 次，验证码 POST 只发 1 次，都包含首次请求。域名解析失败直接结束。超时、连接中断和可重试的 HTTP 错误重新排队，不额外定时等待。详见[每个请求的尝试次数](request-scheduling.md#每个请求的尝试次数)。
+
+网页请求收到 429 或 503 时，按 `Retry-After` 指定的秒数或 HTTP 日期设置冷却（HTTP 日期优先按响应 `Date` 头校准），使用单调时钟计时。单次保护冷却上限为 1 小时；交互等待上限为 30 秒，若响应或当前剩余冷却超过 30 秒，跳过可能阻塞的错误正文读取，不继续等待或重试，直接抛出 `LinovelibCooldownActiveException`（或带 `cooldownExceeded` 标记的 `LinovelibHttpStatusException`）快速失败。即使是最后一次尝试，冷却也适用于同一客户端后续的网页请求。指令缺失或无效时，429 直接失败，503 按普通 5xx 处理。错误响应的正文中途断开时，仍按已收到的状态码和等待指令处理，丢弃未收完的正文和本次 Cookie。
 
 启动探活和推荐共享首页请求及解析结果。HTTP 层合并首页在途请求，至少有一个可展示的推荐栏目时才缓存结果，有效期为 5 分钟。显式离线重试跳过已有缓存，可以等待同 URL 的在途请求。
 
@@ -77,8 +89,9 @@ Map getter 的成本是 O(已登记定义数)，只创建轻量对象，不启�
 | 请求结果 | 当前操作 | 全源离线状态 |
 | --- | --- | --- |
 | 成功 HTTP 响应 | 返回内容，交给业务层识别 | 更新为在线 |
-| 普通请求的 HTTP 错误或传输失败 | 按既有策略重试，最终抛出错误 | 保持之前状态 |
-| 主动首页检查最终失败 | 返回不可用 | 更新为离线 |
+| 普通请求的 HTTP 错误或传输失败 | 满足条件且次数有余时重试，最终失败时抛出错误 | 保持之前状态 |
+| 主动首页检查因长冷却（超过 30 秒）快速失败 | 返回此前状态，避免将限流误判为离线 | 保持之前状态 |
+| 主动首页检查最终失败（非长冷却） | 返回不可用 | 更新为离线 |
 | 协程取消 | 原样传播 | 不修改状态 |
 
 状态在请求释放协调器之前发布，避免旧检查的外层回调覆盖较新的成功结果。普通单页失败不把整个源判为离线；在线也不保证页面可解析。宿主入口继续使用 API 3 已有回退和结果类型，`onLoad` 只启动当前加载检查，不增加后台轮询。
@@ -167,12 +180,24 @@ WebDataSource 让搜索、书单和详情共用同一个 MetadataStore，搜索�
 
 ## 正文与兼容边界
 
-正文分页由 `LinovelibWebDataSource.kt` 内的 `getChapterContentPages` 编排。解析器在还原段落顺序前检查正文末段。如果任一页带有原站明确的加载失败提示，即使 HTTP 状态为 200，也将整章按加载失败处理，让宿主保留本地正文。正常页面仍按最终 URL 识别同章分页，完成格式化和图片本地化后再构建宿主正文组件。修改展开页分页不应连带改变章节编号、同章分页识别或段落还原算法。
+正文分页由 [取章循环](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibChapterLoader.kt) 编排。`LinovelibWebDataSource.getChapterContent` 在进入网络请求前会先校验 `bookId` 与去除前缀后的原站章号：任一为空白时先执行 `ensureActive()` 再直接返回保留对应 ID 的空章节，避免发出无效 404 请求或误记 `CHAPTER_ERROR`。前后章和同章分页都以响应最终地址为基准，保留查询串、去掉锚点。只跟随同源、同书、同章的下一页。请求地址和跳转后的地址都参加去重。若最终路径与请求的书号或章号不符，本次取章失败。交给宿主的前后章编号排除本章自身。
+
+原站有时会在 HTTP 200 正文中明确提示加载失败。解析器在还原段落顺序前，从后往前找最后一个有内容的 `<p>`，跳过空段、空格、`&nbsp;` 和只含换行的段落。含插图的段落也算有内容。只有末段以原站简体或繁体失败提示结尾时才触发补取。
+
+非空白 `<p>` 超过 1 段时，取章循环通过 [LinovelibParagraphOrderRuleStore](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibParagraphOrderRules.kt) 解析页面声明的排序规则。优先命中内置脚本（`/themes/zhmb/js/0k7t7iag.js`）与内存／磁盘缓存（`linovelib/paragraph-order-rules.tsv`，仅持久化已支持的规则，最多 8 条），未命中时通过 `httpClient.loadScript` 合并拉取同源脚本并严格校验结构。脚本不完整（截断、缺少闭合结构等）时不写入缓存，允许下次重新拉取；明确不兼容的规则仅在内存中负缓存 60 秒（不落盘）。规则不兼容、不完整或缺失时停止取章，避免交付乱序正文。0 或 1 段的插图页不受影响。
+
+同一数据源实例内，`LinovelibUnsupportedOrderNotifier` 对“无法正确解析正文，请检查插件是否有更新”提示采用两层去重：当前 Toast 仍在显示期间全局去重，同时按 `(requestOwner, chapterKey)` 记录同一任务与章节的重复失败（关联任务结束时自动清理）；Toast 隐藏且换任务或重新打开章节后可再次提示。为兼容低版本宿主注解扫描，API 30+ 的 `Toast.Callback` 隔离在宿主扫描前缀之外的 [LinovelibApi30ToastCompat](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/compat/linovelib/LinovelibApi30ToastCompat.kt)（`io.nightfish.lightnovelreader.compat.linovelib`），API 24–29 回退使用 4 秒计时窗口释放活跃状态。
+
+只有原站在正文末段明确提示加载失败时，插件才会补取当前页，每章最多一次。残缺正文不参与拼接。补取仍失败、补取时跳回已读页或同章再遇到明确提示时，整章按失败处理。完成格式化和图片本地化后再构建宿主正文组件。
+
+取页被取消或因临时网络错误中断时，按书号和去掉 `linovelib-v3:` 前缀的原站章号保存已校验的页面、访问过的地址、待取地址和补取状态。网页正常取齐后若在处理插图时取消或遭遇临时图片下载失败，只保留合并后的正文和原始图片地址（已落盘图片由磁盘缓存复用）。进度使用 [LinovelibRecentPages](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibRecentPages.kt) 在内存中保存，取出即移除。取消仍传回宿主，插件不会把中断进度交给宿主缓存或写入书库。详见[续取规则](request-scheduling.md#章节中断后继续加载)。
+
+单章目前最多取 100 个原站网页。到达上限时即使仍有同章新页，现有实现也会合并并返回已取内容。宿主可能缓存残章，后续保护设计见[章节触顶处理方案](request-scheduling.md#章节触顶处理方案)。
 
 公开的 `LinovelibPlugin` 注入构造、`LinovelibWebDataSource(Context)` 构造和官方快照格式保持兼容。包名、源 ID、书籍与卷 ID、`linovelib-v3:` 章节编号及 `linovelib/chapter-images` 目录保持既有规则；这些标识关联插件发现和已有用户数据，内部重构不能顺带改名。
 
 官方 API 3 会混淆导航参数类型，直接实现 Maven API 的 `progressBookTagClick(String, NavController)` 无法覆盖发行包回调。`LinovelibHostDataSource` 以宿主实际接口创建动态代理，标签调用转交同一 `LinovelibWebDataSource` 的关联页逻辑，其余方法委托原实例并解包反射异常；数据源不再使用 `@WebDataSource` 自动注册，避免绕过代理。
 
-导航保留 API 3 的 Route 反射适配，并从真实回调的第二参数类型中唯一匹配 `static void(Controller, Object)`，这是官方内置 Wenku8 标签入口实际使用的导航方法。`1.2.2a`、`1.2.3`、`1.2.3c` 发行包均已核对该描述符；不依赖混淆后的类名或方法名，也不猜测其他签名。[构建配置](../plugin/build.gradle.kts) 检查已知不兼容的宿主 API。编译和插件自身的 ABI 检查不替代实际宿主设备验收，新增依赖尤其要检查最终 DEX 与实际宿主运行结果。
+导航保留 API 3 的 Route 反射适配，并从真实回调的第二参数类型中唯一匹配 `static void(Controller, Object)`，这是官方内置 Wenku8 标签入口实际使用的导航方法。`1.2.2a`、`1.2.3`、`1.2.3c` 发行包均已核对该描述符；不依赖混淆后的类名或方法名，也不猜测其他签名。[构建配置](../plugin/build.gradle.kts) 在编译类阶段（`verifyDebugHostClassAbi` / `verifyReleaseHostClassAbi`）和打包 DEX 阶段（`verifyDebugHostAbi` / `verifyReleaseHostAbi`）检查已知不兼容的宿主 API，并禁止宿主注解扫描前缀（`io.nightfish.lightnovelreader.plugin.linovelib`）下的类直接引用或继承高版本平台类（如 API 30+ `Toast.Callback`），同时验证兼容助手已被打入最终 DEX。编译和插件自身的 ABI 检查不替代实际宿主设备验收，新增依赖尤其要检查最终 DEX 与实际宿主运行结果。
 
 宿主刷新与结果展示的历史调用边界见本文的 [分页会话](#分页会话) 和 [解析、元数据与映射](#解析元数据与映射)。主题弹窗与出版社入口的已知问题及作者／标签导航验证范围见 [README 已知限制](../README.md#已知限制)。已验证和未覆盖的范围统一见 [开发与验证](development.md#最近验收基线)。

@@ -122,11 +122,10 @@ fun registerHostClassAbiCheck(variant: String) = tasks.register(
             "j\$/util/Base64",
             "withoutPadding"
         )
-        val offenders = fileTree(
-            layout.buildDirectory.dir(
-                "intermediates/built_in_kotlinc/$variant/compile${variantTitle}Kotlin/classes"
-            )
+        val classesDir = layout.buildDirectory.dir(
+            "intermediates/built_in_kotlinc/$variant/compile${variantTitle}Kotlin/classes"
         )
+        val offenders = fileTree(classesDir)
             .matching { include("**/*.class") }
             .files
             .filter { file ->
@@ -137,14 +136,32 @@ fun registerHostClassAbiCheck(variant: String) = tasks.register(
             "Release classes link APIs unavailable in the host app: " +
                 offenders.joinToString { it.name }
         }
-        val webDataSourceClass = fileTree(
-            layout.buildDirectory.dir(
-                "intermediates/built_in_kotlinc/$variant/compile${variantTitle}Kotlin/classes"
-            )
-        ).matching { include("**/LinovelibWebDataSource.class") }.singleFile
+        val webDataSourceClass = fileTree(classesDir)
+            .matching { include("**/LinovelibWebDataSource.class") }
+            .singleFile
         val webDataSourceBytecode = String(webDataSourceClass.readBytes(), Charsets.ISO_8859_1)
         check("io/nightfish/lightnovelreader/api/Route" !in webDataSourceBytecode) {
             "LinovelibWebDataSource directly links Route; route navigation must stay reflective for LightNovelReader 1.2.x"
+        }
+        val toastCallbackMarker = "android/widget/Toast\$Callback"
+        val scannedPluginClasses = fileTree(classesDir)
+            .matching { include("io/nightfish/lightnovelreader/plugin/linovelib/**/*.class") }
+            .files
+        check(scannedPluginClasses.isNotEmpty()) {
+            "No scanned plugin classes found under io/nightfish/lightnovelreader/plugin/linovelib/"
+        }
+        val scannedPluginToastOffenders = scannedPluginClasses.filter { file ->
+            toastCallbackMarker in String(file.readBytes(), Charsets.ISO_8859_1)
+        }
+        check(scannedPluginToastOffenders.isEmpty()) {
+            "Scanned plugin classes under io.nightfish.lightnovelreader.plugin.linovelib must not reference API 30+ Toast.Callback: " +
+                scannedPluginToastOffenders.joinToString { it.name }
+        }
+        val toastCompatClasses = fileTree(classesDir)
+            .matching { include("io/nightfish/lightnovelreader/compat/linovelib/**/*ToastCompat*.class") }
+            .files
+        check(toastCompatClasses.any { toastCallbackMarker in String(it.readBytes(), Charsets.ISO_8859_1) }) {
+            "API 30+ Toast.Callback compat helper must live outside the plugin scan prefix under io.nightfish.lightnovelreader.compat.linovelib"
         }
     }
 }
@@ -191,6 +208,10 @@ fun verifyPackagedHostAbi(apk: File) {
     val badDex = matchingDex.filterValues { dex -> forbiddenForClass.any(dex::contains) }
     check(badDex.isEmpty()) {
         "$classMarker shares packaged DEX with unavailable host APIs: ${badDex.keys}"
+    }
+    val toastCompatDexMarker = "Lio/nightfish/lightnovelreader/compat/linovelib/LinovelibApi30ToastCompatKt;"
+    check(dexContents.values.any { toastCompatDexMarker in it }) {
+        "API 30+ Toast compat helper $toastCompatDexMarker was not found in packaged DEX files"
     }
 }
 

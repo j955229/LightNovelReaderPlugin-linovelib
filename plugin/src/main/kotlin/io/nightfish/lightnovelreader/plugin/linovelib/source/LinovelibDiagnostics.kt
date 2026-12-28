@@ -47,6 +47,9 @@ internal fun Throwable.rethrowIfCancellation() {
     if (this is CancellationException) throw this
 }
 
+internal fun elapsedMilliseconds(startedAtNanos: Long): Long =
+    (System.nanoTime() - startedAtNanos) / 1_000_000
+
 private fun writeAndroidLog(level: Int, tag: String, message: String, throwable: Throwable?) {
     if (throwable == null) {
         Log.println(level, tag, message)

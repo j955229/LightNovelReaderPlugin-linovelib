@@ -2,6 +2,7 @@ package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -18,47 +19,101 @@ import io.nightfish.lightnovelreader.api.util.Cache
 import io.nightfish.lightnovelreader.api.web.WebBookDataSource
 import io.nightfish.lightnovelreader.api.web.explore.ExplorePageProvider
 import io.nightfish.lightnovelreader.api.web.search.SearchProvider
+import io.nightfish.lightnovelreader.compat.linovelib.attachApi30ToastHiddenCallback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
 
 internal val LINOVELIB_SOURCE_ID = "linovelib".hashCode()
 
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun currentRequestOwner(context: CoroutineContext): Job? = try {
+    context[Job]?.parent
+} catch (_: NoSuchMethodError) {
+    null
+} catch (_: AbstractMethodError) {
+    null
+}
+
 @Suppress("unused")
 class LinovelibWebDataSource internal constructor(
-    context: Context,
+    private val context: Context,
     private val metadata: LinovelibMetadataStore,
     private val diagnostics: LinovelibDiagnostics = LinovelibDiagnostics(),
     htmlLoader: (suspend (String) -> String)? = null,
-    searchHtmlLoader: (suspend (String) -> LinovelibHtmlResponse)? = null
+    searchHtmlLoader: (suspend (String) -> LinovelibHtmlResponse)? = null,
+    private val host: String = LinovelibUrls.HOST
 ) : WebBookDataSource {
     // Keep the host's public injection constructor unchanged.
     constructor(context: Context) : this(context, LinovelibMetadataStore())
 
-    private val parser = LinovelibHtmlParser(host = LinovelibUrls.HOST)
+    private val parser = LinovelibHtmlParser(host = host)
     private val scope = CoroutineScope(Dispatchers.IO)
     internal val searchDialog = LinovelibSearchDialog(context)
     private val httpClient = LinovelibHttpClient(
+        host = host,
         diagnostics = diagnostics,
         searchPrompt = searchDialog,
         searchNowMillis = SystemClock::elapsedRealtime
     )
+    private val paragraphOrderRules = LinovelibParagraphOrderRuleStore(
+        host = host,
+        diagnostics = diagnostics,
+        cacheFile = File(context.filesDir, "linovelib/paragraph-order-rules.tsv"),
+        fetchScript = httpClient::loadScript
+    )
     private val notifyUser: (String) -> Unit = { message ->
-        runCatching {
+        showNotification(message)
+    }
+    private val unsupportedOrderNotifier = LinovelibUnsupportedOrderNotifier(
+        showMessage = { message, onHidden -> showNotification(message, onHidden) }
+    )
+    private val chapters = LinovelibChapterLoader(
+        parser = parser,
+        diagnostics = diagnostics,
+        loadPage = httpClient::loadChapterPage,
+        host = host,
+        paragraphOrderRules = paragraphOrderRules
+    )
+
+    private fun showNotification(message: String, onHidden: (() -> Unit)? = null) {
+        val hiddenFired = AtomicBoolean(false)
+        val notifyHidden: () -> Unit = {
+            if (onHidden != null && hiddenFired.compareAndSet(false, true)) {
+                onHidden()
+            }
+        }
+        val posted = runCatching {
             val appContext = context.applicationContext ?: context
             Handler(Looper.getMainLooper()).post {
-                runCatching { Toast.makeText(appContext, message, Toast.LENGTH_LONG).show() }
+                val shown = runCatching {
+                    val toast = Toast.makeText(appContext, message, Toast.LENGTH_LONG)
+                    if (onHidden != null && Build.VERSION.SDK_INT >= 30) {
+                        attachApi30ToastHiddenCallback(toast, notifyHidden)
+                    }
+                    toast.show()
+                }.isSuccess
+                if (!shown) {
+                    notifyHidden()
+                }
             }
+        }.onFailure(Throwable::rethrowIfCancellation).getOrDefault(false)
+        if (!posted) {
+            notifyHidden()
         }
     }
     private val loadHtml = htmlLoader ?: httpClient::loadHtml
     private val details = LinovelibBookDetails(
-        loadHtml, parser, metadata = metadata
+        loadHtml, parser, host = host, metadata = metadata
     )
     private var offlineProbeJob: Job? = null
     override val permits: Int = 1
@@ -75,6 +130,7 @@ class LinovelibWebDataSource internal constructor(
         diagnostics,
         metadata,
         details,
+        host = host,
         onPartialPageError = notifyUser
     )
     // 阅读器按 ID 分别缓存首页和详情入口，重新启用后两者可能来自不同实例。
@@ -86,7 +142,7 @@ class LinovelibWebDataSource internal constructor(
         loadHtml,
         parser,
         { searchProvider.searchRelated(it) },
-        LinovelibUrls.HOST,
+        host,
         metadata,
         loadHomepageRows = httpClient::loadHomepageRows,
         reenabledPages = {
@@ -102,7 +158,7 @@ class LinovelibWebDataSource internal constructor(
     )
     override val imageHeader: Map<String, String> = mapOf(
         "User-Agent" to LINOVELIB_CONTENT_USER_AGENT,
-        "Referer" to LinovelibUrls.HOST,
+        "Referer" to host,
         "Accept" to "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
     )
 
@@ -133,7 +189,7 @@ class LinovelibWebDataSource internal constructor(
 
     override suspend fun getBookVolumes(id: String): BookVolumes = withContext(Dispatchers.IO) {
         runCatching {
-            parser.parseCatalog(id, loadHtml(LinovelibUrls.catalog(LinovelibUrls.HOST, id)))
+            parser.parseCatalog(id, loadHtml(LinovelibUrls.catalog(host, id)))
                 .also(metadata::rememberCatalog)
                 .toBookVolumes()
         }.getOrElse { error ->
@@ -146,24 +202,35 @@ class LinovelibWebDataSource internal constructor(
     override suspend fun getChapterContent(
         chapterId: String,
         bookId: String
-    ): ChapterContent = withContext(Dispatchers.IO) {
-        val currentChapterId = LinovelibChapterIds.forApp(chapterId)
-        runCatching {
-            getChapterContentPages(
-                chapterId = currentChapterId,
-                bookId = bookId,
-                parser = parser,
-                diagnostics = diagnostics,
-                loadPage = httpClient::loadChapterPage
-            ).toChapterContent()
-        }.getOrElse { error ->
-            error.rethrowIfCancellation()
-            diagnostics.error(
-                "CHAPTER_ERROR",
-                error,
-                mapOf("bookId" to bookId, "chapterId" to chapterId)
-            )
-            ChapterContent.empty(currentChapterId)
+    ): ChapterContent {
+        val websiteChapterId = LinovelibChapterIds.forWebsite(chapterId)
+        if (bookId.isBlank() || websiteChapterId.isBlank()) {
+            currentCoroutineContext().ensureActive()
+            return ChapterContent.empty(LinovelibChapterIds.forApp(chapterId))
+        }
+        val requestOwner = currentRequestOwner(currentCoroutineContext())
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                imageStore.withBatch { batch ->
+                    chapters.load(
+                        chapterId = chapterId,
+                        bookId = bookId,
+                        onPageBlocks = batch::prefetch
+                    ) { it.toChapterContent { blocks -> batch.localize(blocks, failOnTemporaryFailure = true) } }
+                }
+            }.getOrElse { error ->
+                error.rethrowIfCancellation()
+                if (error is UnsupportedParagraphOrderScriptException) {
+                    val chapterKey = ReaderChapterKey(bookId, LinovelibChapterIds.forWebsite(chapterId))
+                    unsupportedOrderNotifier.notify(error, requestOwner, chapterKey)
+                }
+                diagnostics.error(
+                    "CHAPTER_ERROR",
+                    error,
+                    mapOf("bookId" to bookId, "chapterId" to chapterId)
+                )
+                ChapterContent.empty(LinovelibChapterIds.forApp(chapterId))
+            }
         }
     }
 
@@ -172,11 +239,24 @@ class LinovelibWebDataSource internal constructor(
         volume: Volume,
         volumeChapterContentMap: MutableMap<String, ChapterContent>,
         context: Context
-    ): Uri? {
-        val firstChapter = volume.chapters.firstOrNull() ?: return null
-        val coverUrl = metadata.volumeCover(bookId, firstChapter.id) ?: return null
-        val cover = imageStore.localize(listOf(ParsedContentBlock.Image(coverUrl))).firstOrNull() ?: return null
-        return Uri.parse((cover as ParsedContentBlock.Image).url)
+    ): Uri? = withContext(Dispatchers.IO) {
+        val firstChapter = volume.chapters.firstOrNull() ?: return@withContext null
+        val coverUrl = metadata.volumeCover(bookId, firstChapter.id) ?: return@withContext null
+        val startedAt = System.nanoTime()
+        val cover = runCatching {
+            imageStore.localize(listOf(ParsedContentBlock.Image(coverUrl)), failOnTemporaryFailure = false)
+        }.onFailure(Throwable::rethrowIfCancellation).getOrNull()?.firstOrNull()
+            ?: return@withContext null
+        diagnostics.info(
+            "VOLUME_COVER",
+            linkedMapOf(
+                "bookId" to bookId,
+                "firstChapterId" to firstChapter.id,
+                "url" to coverUrl,
+                "elapsedMs" to elapsedMilliseconds(startedAt)
+            )
+        )
+        Uri.parse((cover as ParsedContentBlock.Image).url)
     }
 
     internal fun openRelatedPage(tag: String, navController: Any?) {
@@ -192,8 +272,10 @@ class LinovelibWebDataSource internal constructor(
         diagnostics.info("RELATED_NAV_DONE", mapOf("mode" to "route", "pageId" to pageId))
     }
 
-    private suspend fun ParsedChapterContent.toChapterContent(): ChapterContent {
-        val localizedBlocks = imageStore.localize(LinovelibContentFormatter.format(blocks))
+    private suspend fun ParsedChapterContent.toChapterContent(
+        localizeImages: suspend (List<ParsedContentBlock>) -> List<ParsedContentBlock>
+    ): ChapterContent {
+        val localizedBlocks = localizeImages(LinovelibContentFormatter.format(blocks))
         val content = ContentBuilder().apply {
             localizedBlocks.forEach { block ->
                 when (block) {
@@ -211,120 +293,4 @@ class LinovelibWebDataSource internal constructor(
             nextChapter = nextChapterId
         )
     }
-}
-
-private const val MAX_CHAPTER_PAGES = 100
-
-internal suspend fun getChapterContentPages(
-    chapterId: String,
-    bookId: String,
-    parser: LinovelibHtmlParser,
-    diagnostics: LinovelibDiagnostics,
-    loadPage: suspend (String) -> LinovelibHtmlResponse,
-    host: String = LinovelibUrls.HOST
-): ParsedChapterContent {
-    val websiteChapterId = LinovelibChapterIds.forWebsite(chapterId)
-    val pages = mutableListOf<ParsedChapterContent>()
-    val visitedUrls = mutableSetOf<String>()
-    var nextUrl = LinovelibUrls.chapter(host, bookId, websiteChapterId)
-    var pageCount = 0
-    diagnostics.info(
-        "CHAPTER_START",
-        linkedMapOf(
-            "bookId" to bookId,
-            "chapterId" to chapterId,
-            "websiteChapterId" to websiteChapterId,
-            "url" to nextUrl
-        )
-    )
-
-    while (true) {
-        if (pageCount >= MAX_CHAPTER_PAGES) {
-            diagnostics.info("CHAPTER_STOP", mapOf("reason" to "page-limit", "pages" to pageCount))
-            break
-        }
-        if (!visitedUrls.add(nextUrl)) {
-            diagnostics.info(
-                "CHAPTER_STOP",
-                mapOf("reason" to "repeated-url", "pages" to pageCount, "url" to nextUrl)
-            )
-            break
-        }
-        pageCount++
-        val response = loadPage(nextUrl)
-        val finalUrl = response.finalUrl
-        if (finalUrl != nextUrl && !visitedUrls.add(finalUrl)) {
-            diagnostics.info(
-                "CHAPTER_STOP",
-                mapOf("reason" to "repeated-url", "pages" to pageCount, "url" to finalUrl)
-            )
-            break
-        }
-        val page = parser.parseChapterContent(
-            chapterId = websiteChapterId,
-            html = response.html,
-            baseUrl = finalUrl
-        )
-        require(!page.loadFailed) { "Incomplete Linovelib chapter page: $finalUrl" }
-        pages.add(page)
-        val candidate = page.nextPageUrl.takeIf(String::isNotBlank)
-            ?.let { URI(finalUrl).resolve(it).toString() }.orEmpty()
-        val candidateChapterId = parser.chapterIdFromHref(candidate)
-        val isSameChapterPage = candidateChapterId == websiteChapterId
-        val textBlocks = page.blocks.filterIsInstance<ParsedContentBlock.Text>()
-        diagnostics.info(
-            "CHAPTER_PAGE",
-            linkedMapOf(
-                "page" to pageCount,
-                "url" to nextUrl,
-                "blocks" to page.blocks.size,
-                "textBlocks" to textBlocks.size,
-                "textChars" to textBlocks.sumOf { it.text.length },
-                "images" to page.blocks.count { it is ParsedContentBlock.Image },
-                "nextUrl" to candidate,
-                "nextId" to candidateChapterId,
-                "sameChapterPage" to isSameChapterPage
-            )
-        )
-        if (!isSameChapterPage) {
-            diagnostics.info(
-                "CHAPTER_STOP",
-                mapOf(
-                    "reason" to if (candidate.isBlank()) "no-next-url" else "next-chapter",
-                    "pages" to pageCount,
-                    "nextUrl" to candidate,
-                    "nextId" to candidateChapterId
-                )
-            )
-            break
-        }
-        nextUrl = candidate
-    }
-
-    val first = pages.first()
-    val last = pages.last()
-    diagnostics.info(
-        "CHAPTER_DONE",
-        linkedMapOf(
-            "bookId" to bookId,
-            "chapterId" to chapterId,
-            "websiteChapterId" to websiteChapterId,
-            "pages" to pages.size,
-            "blocks" to pages.sumOf { it.blocks.size },
-            "textChars" to pages.sumOf { page ->
-                page.blocks.filterIsInstance<ParsedContentBlock.Text>().sumOf { it.text.length }
-            },
-            "images" to pages.sumOf { page -> page.blocks.count { it is ParsedContentBlock.Image } },
-            "previousId" to first.previousChapterId,
-            "nextId" to last.nextChapterId
-        )
-    )
-    return ParsedChapterContent(
-        id = chapterId,
-        title = first.title,
-        previousChapterId = LinovelibChapterIds.forApp(first.previousChapterId),
-        nextChapterId = LinovelibChapterIds.forApp(last.nextChapterId),
-        nextPageUrl = last.nextPageUrl,
-        blocks = pages.flatMap { it.blocks }
-    )
 }

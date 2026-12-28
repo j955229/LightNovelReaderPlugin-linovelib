@@ -5,6 +5,7 @@ import org.jsoup.nodes.Element
 import org.jsoup.nodes.TextNode
 import java.net.URI
 import java.time.LocalDate
+import java.util.Locale
 
 internal data class ParsedBookInformation(
     val id: String,
@@ -75,6 +76,18 @@ internal data class ParsedListPage(
 internal sealed class ParsedContentBlock {
     data class Text(val text: String) : ParsedContentBlock()
     data class Image(val url: String) : ParsedContentBlock()
+}
+
+internal class PreparedChapterPage(
+    val loadFailed: Boolean,
+    val nonEmptyParagraphCount: Int,
+    val inlineRuleScript: String?,
+    val candidateScriptUrls: List<String>,
+    val hasExternalScripts: Boolean,
+    private val buildContent: (LinovelibParagraphOrderRule) -> ParsedChapterContent
+) {
+    fun finish(rule: LinovelibParagraphOrderRule = LinovelibParagraphOrder.BUILTIN_RULE): ParsedChapterContent =
+        buildContent(rule)
 }
 
 internal class LinovelibHtmlParser(
@@ -153,49 +166,144 @@ internal class LinovelibHtmlParser(
     fun parseChapterContent(
         chapterId: String,
         html: String,
+        baseUrl: String,
+        rule: LinovelibParagraphOrderRule = LinovelibParagraphOrder.BUILTIN_RULE
+    ): ParsedChapterContent = prepareChapterContent(chapterId, html, baseUrl).finish(rule)
+
+    fun prepareChapterContent(
+        chapterId: String,
+        html: String,
         baseUrl: String
-    ): ParsedChapterContent {
+    ): PreparedChapterPage {
         val document = Jsoup.parse(html, baseUrl)
         val content = requireNotNull(document.selectFirst("#acontent")) {
             "Unrecognized Linovelib chapter page: $baseUrl"
         }
-        content.select(".cgo, center, script, style, ins").remove()
-        val elements = content.children()
+        val base = LinovelibUrls.chapterPageUri(baseUrl)
+        val scripts = document.select("script")
+        val inlineRuleScript = scripts
+            .firstOrNull { script ->
+                !script.hasAttr("src") &&
+                    script.data().contains(LinovelibParagraphOrderScriptParser.RULES_BEGIN_MARKER)
+            }
+            ?.data()
+        val (candidateScriptUrls, hasExternalScripts) = extractCandidateRuleScripts(scripts, base)
+        val readParams = scripts.joinToString("\n") { it.data() }
+        val orderChapterId = readParamChapterId(readParams) ?: chapterId
+        val rawElements = content.children()
         // 原站会用 HTTP 200 返回截断的正文。按网页原顺序检查末段，避免误判脚本和页脚。
-        val lastParagraph = elements.lastOrNull { it.normalName() == "p" }?.text().orEmpty()
-        val orderedElements = restoreParagraphs(chapterId, elements)
-        val blocks = orderedElements.flatMap(::parseContentBlocks)
-        val readParams = document.select("script")
-            .joinToString("\n") { it.data() }
-        val previousUrl = readParamUrl(readParams, PREVIOUS_URL)
-        val nextUrl = readParamUrl(readParams, NEXT_URL)
+        // 提示后可能还有空段落或 &nbsp;。纯插图段落仍是有效内容。
+        val lastParagraph = rawElements.lastOrNull {
+            it.normalName() == "p" && !it.hasClass("cgo") &&
+                (it.text().isNotBlank() || it.selectFirst("img") != null)
+        }?.text().orEmpty().trimEnd()
+        val loadFailed = lastParagraph.endsWith("（內容加載失敗！請刷新或更換瀏覽器）") ||
+            lastParagraph.endsWith("（内容加载失败！请刷新或更换浏览器）")
+        val paragraphPositions = rawElements.indices.filter { index ->
+            isReorderableParagraph(rawElements[index])
+        }
 
-        return ParsedChapterContent(
-            id = chapterId,
-            title = document.selectFirst("#atitle")?.text().orEmpty(),
-            previousChapterId = chapterIdFromHref(previousUrl).orEmpty(),
-            nextChapterId = chapterIdFromHref(nextUrl).orEmpty(),
-            nextPageUrl = nextUrl,
-            blocks = blocks,
-            loadFailed = lastParagraph.endsWith("（內容加載失敗！請刷新或更換瀏覽器）") ||
-                lastParagraph.endsWith("（内容加载失败！请刷新或更换浏览器）")
-        )
+        return PreparedChapterPage(
+            loadFailed = loadFailed,
+            nonEmptyParagraphCount = paragraphPositions.size,
+            inlineRuleScript = inlineRuleScript,
+            candidateScriptUrls = candidateScriptUrls,
+            hasExternalScripts = hasExternalScripts
+        ) { rule ->
+            // 先按浏览器原始 #acontent 子节点恢复段落顺序，再移除广告与脚本节点，避免计数偏差。
+            val orderedElements = restoreParagraphs(orderChapterId, rawElements, paragraphPositions, rule)
+            val blocks = orderedElements
+                .filterNot(::isRemovedChapterElement)
+                .flatMap { element ->
+                    element.select(REMOVED_CHAPTER_SELECTOR).remove()
+                    parseContentBlocks(element)
+                }
+            val previousUrl = readParamUrl(readParams, PREVIOUS_URL)
+            val nextUrl = readParamUrl(readParams, NEXT_URL)
+            val bookId = LinovelibUrls.chapterPath(base)?.bookId
+            fun linkedChapterId(href: String): String {
+                // 邻章编号允许缺失。正文通过完整性检查后，取章循环会严格解析下一页地址。
+                val link = runCatching { LinovelibUrls.resolveChapterLink(base, href) }.getOrNull() ?: return ""
+                val target = LinovelibUrls.chapterPath(link) ?: return ""
+                return target.chapterId.takeIf { target.bookId == bookId }.orEmpty()
+            }
+
+            ParsedChapterContent(
+                id = chapterId,
+                title = document.selectFirst("#atitle")?.text().orEmpty(),
+                previousChapterId = linkedChapterId(previousUrl),
+                nextChapterId = linkedChapterId(nextUrl),
+                nextPageUrl = nextUrl,
+                blocks = blocks,
+                loadFailed = loadFailed
+            )
+        }
     }
 
-    private fun restoreParagraphs(chapterId: String, elements: List<Element>): List<Element> {
-        val positions = elements.indices.filter { index ->
-            val element = elements[index]
-            element.normalName() == "p" && NON_WHITESPACE.containsMatchIn(element.html())
-        }
+    private fun restoreParagraphs(
+        chapterId: String,
+        elements: List<Element>,
+        positions: List<Int>,
+        rule: LinovelibParagraphOrderRule
+    ): List<Element> {
         val restoredParagraphs = LinovelibParagraphOrder.restore(
-            chapterId,
-            positions.map(elements::get)
+            chapterId = chapterId,
+            shuffled = positions.map(elements::get),
+            rule = rule
         )
         return elements.toMutableList().apply {
             positions.forEachIndexed { paragraphIndex, elementIndex ->
                 this[elementIndex] = restoredParagraphs[paragraphIndex]
             }
         }
+    }
+
+    private fun isReorderableParagraph(element: Element): Boolean =
+        element.normalName() == "p" && element.html().any { !it.isJsWhitespace() }
+
+    private fun isRemovedChapterElement(element: Element): Boolean =
+        element.hasClass("cgo") || element.normalName() in REMOVED_CHAPTER_TAGS
+
+    private fun extractCandidateRuleScripts(
+        scripts: List<Element>,
+        base: URI
+    ): Pair<List<String>, Boolean> {
+        val primary = mutableListOf<String>()
+        val secondary = mutableListOf<String>()
+        var hasExternalSameOrigin = false
+        for (script in scripts) {
+            val src = script.attr("src").trim()
+            if (src.isEmpty()) continue
+            val resolved = runCatching { LinovelibUrls.resolveChapterLink(base, src) }.getOrNull() ?: continue
+            hasExternalSameOrigin = true
+            val path = resolved.rawPath.orEmpty().lowercase(Locale.ROOT)
+            val fileName = path.substringAfterLast('/')
+            if (!fileName.endsWith(".js")) continue
+            if (path.startsWith("/cdn-cgi/") || path.startsWith("/comment/")) continue
+            if (isKnownStaticScript(fileName)) continue
+            val url = resolved.toString()
+            if (path.startsWith("/themes/") && !fileName.startsWith("readtools")) {
+                primary += url
+            } else {
+                secondary += url
+            }
+        }
+        return (primary + secondary).distinct() to hasExternalSameOrigin
+    }
+
+    private fun isKnownStaticScript(fileName: String): Boolean =
+        fileName.startsWith("jquery") ||
+            fileName.startsWith("lazysizes") ||
+            fileName in KNOWN_STATIC_SCRIPTS
+
+    private fun readParamChapterId(script: String): String? =
+        READ_PARAM_CHAPTER_ID.find(script)?.groupValues?.get(2)?.takeIf { it.isNotEmpty() }
+
+    private fun Char.isJsWhitespace(): Boolean = when (this) {
+        '\t', '\n', '\u000B', '\u000C', '\r', ' ',
+        '\u00A0', '\u1680', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000', '\uFEFF' -> true
+        in '\u2000'..'\u200A' -> true
+        else -> false
     }
 
     fun parseExploreRows(html: String): List<ParsedExploreRow> {
@@ -409,7 +517,7 @@ internal class LinovelibHtmlParser(
         val text = StringBuilder()
 
         fun flushText() {
-            val cleaned = cleanContentText(text.toString())
+            val cleaned = cleanContentText(normalizeNewLines(text.toString()))
             if (cleaned.isNotEmpty()) blocks += ParsedContentBlock.Text(cleaned)
             text.clear()
         }
@@ -425,7 +533,7 @@ internal class LinovelibHtmlParser(
                         flushText()
                         blocks += nested
                     }
-                    else -> text.append(node.textWithNewLines())
+                    else -> appendElementWithNewLines(node, text)
                 }
             }
         }
@@ -449,7 +557,7 @@ internal class LinovelibHtmlParser(
     private fun readParamUrl(script: String, pattern: Regex): String =
         pattern.find(script)?.groupValues?.get(2).orEmpty()
 
-    fun chapterIdFromHref(href: String): String? =
+    private fun chapterIdFromHref(href: String): String? =
         CHAPTER_ID.find(href)?.groupValues?.get(1)
 
     private fun normalizeUrl(raw: String): String {
@@ -465,20 +573,49 @@ internal class LinovelibHtmlParser(
     }
 
     private fun Element.textWithNewLines(): String {
-        val parts = mutableListOf<String>()
+        val builder = StringBuilder()
+        appendChildrenWithNewLines(builder)
+        return normalizeNewLines(builder.toString())
+    }
+
+    private fun Element.appendChildrenWithNewLines(target: StringBuilder) {
         childNodes().forEach { node ->
             when (node) {
-                is TextNode -> node.text().trim().takeIf { it.isNotEmpty() }?.let(parts::add)
-                is Element -> when (node.normalName()) {
-                    "br" -> parts.add("\n")
-                    else -> node.textWithNewLines().takeIf { it.isNotEmpty() }?.let(parts::add)
-                }
+                is TextNode -> target.append(node.text())
+                is Element -> appendElementWithNewLines(node, target)
             }
         }
-        return parts.joinToString("\n")
-            .replace(REPEATED_NEW_LINES, "\n")
-            .trim()
     }
+
+    private fun appendElementWithNewLines(element: Element, target: StringBuilder) {
+        when {
+            element.normalName() == "br" -> target.append('\n')
+            element.normalName() == "rt" -> {
+                val rubyText = StringBuilder()
+                element.appendChildrenWithNewLines(rubyText)
+                val normalized = normalizeNewLines(rubyText.toString())
+                if (normalized.isNotEmpty()) {
+                    val parentHasRp = element.parent()?.let { parent ->
+                        parent.normalName() == "ruby" && parent.children().any { it.normalName() == "rp" }
+                    } == true
+                    if (parentHasRp) target.append(normalized)
+                    else target.append('(').append(normalized).append(')')
+                }
+            }
+            element.isBlock -> {
+                if (target.isNotEmpty() && target.last() != '\n') target.append('\n')
+                element.appendChildrenWithNewLines(target)
+                if (target.isNotEmpty() && target.last() != '\n') target.append('\n')
+            }
+            else -> element.appendChildrenWithNewLines(target)
+        }
+    }
+
+    private fun normalizeNewLines(text: String): String = text
+        .replace(REPEATED_INLINE_SPACES, " ")
+        .replace(SPACES_AROUND_NEW_LINE, "\n")
+        .replace(REPEATED_NEW_LINES, "\n")
+        .trim()
 
     private fun cleanContentText(text: String): String {
         val failureMarkerIndex = listOf(CONTENT_LOAD_FAILED, SIMPLIFIED_CONTENT_LOAD_FAILED)
@@ -510,7 +647,6 @@ internal class LinovelibHtmlParser(
 
     private companion object {
         val STATUS_COMPLETE = Regex("完[结結]")
-        val NON_WHITESPACE = Regex("""\S""")
         val TOP_PAGE = Regex("""/top(?:full)?/[^/]+/\d+\.html""")
         val ENCODED_PATH_TRAVERSAL = Regex("""%(?:2[eEfF]|5[cC])""")
         val PAGE_COUNT = Regex("""\u7b2c\d+/(\d+)\u9875""")
@@ -521,10 +657,15 @@ internal class LinovelibHtmlParser(
         val LAST_UPDATED = Regex("""\d{4}-\d{2}-\d{2}""")
         val PREVIOUS_URL = Regex("""url_previous\s*:\s*(['"])(.*?)\1""")
         val NEXT_URL = Regex("""url_next\s*:\s*(['"])(.*?)\1""")
+        val READ_PARAM_CHAPTER_ID = Regex("""chapterid\s*:\s*(['"]?)(\d+)\1""")
         val REPEATED_NEW_LINES = Regex("\n{2,}")
         val LOAD_FAILURE_TAIL = Regex("""(?:…|．){1,}[（(]?$|\.{3,}[（(]?$""")
         val HTML_BREAK = Regex("""(?i)<br\s*/?>""")
+        val REPEATED_INLINE_SPACES = Regex("[ \t]{2,}")
         val SPACES_AROUND_NEW_LINE = Regex("[ \t]*\n[ \t]*")
+        const val REMOVED_CHAPTER_SELECTOR = ".cgo, center, script, style, ins"
+        val REMOVED_CHAPTER_TAGS = setOf("center", "script", "style", "ins")
+        val KNOWN_STATIC_SCRIPTS = setOf("json2.js", "darkmode.js", "common.js", "zation.js")
         const val CONTENT_LOAD_FAILED = "\u5167\u5bb9\u52a0\u8f09\u5931\u6557"
         const val SIMPLIFIED_CONTENT_LOAD_FAILED = "\u5185\u5bb9\u52a0\u8f7d\u5931\u8d25"
         const val MOBILE_PAGE_WARNING = "\u624b\u6a5f\u7248\u9801\u9762"

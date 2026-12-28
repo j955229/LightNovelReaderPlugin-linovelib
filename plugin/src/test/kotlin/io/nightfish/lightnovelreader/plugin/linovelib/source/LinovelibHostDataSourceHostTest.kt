@@ -1,13 +1,23 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
+import android.content.ContextWrapper
 import io.nightfish.lightnovelreader.api.web.WebBookDataSource
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Run against the installed host: the Maven API cannot reproduce the renamed callback type. */
 class LinovelibHostDataSourceHostTest {
@@ -181,6 +191,83 @@ class LinovelibHostDataSourceHostTest {
         val before = pages.keys.toSet()
         LinovelibHostDataSource.tagClickMethod.invoke(wrapped, "  ", null)
         assertEquals(before, pages.keys)
+    }
+
+    @Test
+    fun blankBookOrChapterIdReturnsEmptyChapterWithoutNetworkOrErrorLog() = runBlocking {
+        withTimeout(5_000) {
+            val requests = AtomicInteger()
+            val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+            val worker = Thread({
+                while (!server.isClosed) {
+                    val socket = try {
+                        server.accept()
+                    } catch (_: IOException) {
+                        break
+                    }
+                    requests.incrementAndGet()
+                    runCatching {
+                        socket.use { client ->
+                            client.getOutputStream().write(
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .toByteArray(Charsets.ISO_8859_1)
+                            )
+                        }
+                    }
+                }
+            }, "linovelib-blank-chapter-guard-test").apply {
+                isDaemon = true
+                start()
+            }
+            try {
+                val events = CopyOnWriteArrayList<String>()
+                val dataSource = LinovelibWebDataSource(
+                    context = object : ContextWrapper(null) {
+                        override fun getFilesDir() = File("/data/local/tmp/linovelib-host-test-unused")
+                    },
+                    metadata = LinovelibMetadataStore(),
+                    diagnostics = LinovelibDiagnostics { _, _, message, _ -> events += message },
+                    host = "http://127.0.0.1:${server.localPort}"
+                )
+                val wrapped = LinovelibHostDataSource.wrap(dataSource, dataSource::openRelatedPage)
+
+                val blankCases = listOf(
+                    "" to "2013",
+                    "   " to "2013",
+                    "linovelib-v3:" to "2013",
+                    "linovelib-v3:  " to "2013",
+                    "101" to "",
+                    "101" to "   ",
+                    "linovelib-v3:101" to "",
+                    "linovelib-v3:101" to "   "
+                )
+                for ((chapterId, bookId) in blankCases) {
+                    val content = wrapped.getChapterContent(chapterId, bookId)
+                    assertTrue("Expected empty chapter for ($chapterId, $bookId)", content.isEmpty())
+                    assertEquals(LinovelibChapterIds.forApp(chapterId), content.id)
+                }
+
+                for ((chapterId, bookId) in listOf("" to "2013", "linovelib-v3:" to "2013", "linovelib-v3:101" to "   ")) {
+                    var failure: Throwable? = null
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        coroutineContext[Job]?.cancel(CancellationException("Already cancelled"))
+                        failure = runCatching {
+                            wrapped.getChapterContent(chapterId, bookId)
+                        }.exceptionOrNull()
+                    }.join()
+                    assertTrue(
+                        "Expected CancellationException for ($chapterId, $bookId), got $failure",
+                        failure is CancellationException
+                    )
+                }
+
+                assertEquals(0, requests.get())
+                assertTrue(events.none { it.startsWith("CHAPTER_ERROR") })
+            } finally {
+                runCatching { server.close() }
+                worker.join(2_000)
+            }
+        }
     }
 
     private fun source(load: suspend (String) -> String = { "<h1 class=\"book-title\">Live title</h1>" }) =

@@ -306,6 +306,18 @@ class LinovelibHtmlParserTest {
     }
 
     @Test
+    fun chapterFailureNoticeMustEndTheLastNonEmptyParagraphInOriginalOrder() {
+        val url = LinovelibUrls.chapter(LinovelibUrls.HOST, "1", "101")
+        fun parse(tail: String) = parser.parseChapterContent(
+            "101", """<div id="acontent"><p>Text（內容加載失敗！請刷新或更換瀏覽器）　</p>$tail</div>""", url
+        )
+
+        assertTrue(parse("<p>&nbsp;</p><p> </p>").loadFailed)
+        assertFalse(parse("<p>Ending</p><p>&nbsp;</p>").loadFailed)
+        assertFalse(parse("""<p><img src="/image.jpg"></p><p></p>""").loadFailed)
+    }
+
+    @Test
     fun parseChapterContentKeepsCapturedTextAfterPunctuationBeforeLoadFailureMarker() {
         // Exact paragraph extracts and raw-response provenance are in html/load-failure-fixtures.txt.
         val cases = listOf(
@@ -381,6 +393,94 @@ class LinovelibHtmlParserTest {
         ).forEach { (source, visible) ->
             assertEquals("visible #$visible", "P$source", texts[visible - 1])
         }
+    }
+
+    @Test
+    fun parseChapterContentSkipsFullWidthSpaceParagraphsDuringOrderRestore() {
+        val shuffled = (0..19).toList() + listOf(23, 21, 20, 27, 29, 26, 28, 24, 25, 22)
+        val html = buildString {
+            append("""<div id="acontent">""")
+            shuffled.forEachIndexed { index, paragraph ->
+                if (index == 10 || index == 24) append("<p>\u3000</p>")
+                append("<p>Paragraph $paragraph</p>")
+            }
+            append("</div>")
+        }
+
+        val chapter = parser.parseChapterContent(
+            chapterId = "61960",
+            html = html,
+            baseUrl = LinovelibUrls.chapter(LinovelibUrls.HOST, "1", "61960")
+        )
+
+        assertEquals(
+            (0..29).map { ParsedContentBlock.Text("Paragraph $it") },
+            chapter.blocks
+        )
+    }
+
+    @Test
+    fun parseChapterContentRestoresOrderBeforeRemovingAdParagraphs() {
+        val shuffled = (0..19).toList() + listOf(23, 21, 20, 27, 29, 26, 28, 24, 25, 22)
+        val html = buildString {
+            append("""<div id="acontent">""")
+            shuffled.forEach { paragraph ->
+                if (paragraph == 25) {
+                    append("""<p class="cgo">Ad slot $paragraph</p>""")
+                } else {
+                    append("<p>Paragraph $paragraph</p>")
+                }
+            }
+            append("</div>")
+        }
+
+        val chapter = parser.parseChapterContent(
+            chapterId = "61960",
+            html = html,
+            baseUrl = LinovelibUrls.chapter(LinovelibUrls.HOST, "1", "61960")
+        )
+
+        assertEquals(
+            (0..29).filterNot { it == 25 }.map { ParsedContentBlock.Text("Paragraph $it") },
+            chapter.blocks
+        )
+    }
+
+    @Test
+    fun parseChapterContentUsesReadParamsChapterIdForParagraphOrder() {
+        val shuffled = (0..19).toList() + listOf(23, 21, 20, 27, 29, 26, 28, 24, 25, 22)
+        val html = buildString {
+            append("""<script>var ReadParams={chapterid:'61960'};</script>""")
+            append("""<div id="acontent">""")
+            shuffled.forEach { append("<p>Paragraph $it</p>") }
+            append("</div>")
+        }
+
+        val chapter = parser.parseChapterContent(
+            chapterId = "99999",
+            html = html,
+            baseUrl = LinovelibUrls.chapter(LinovelibUrls.HOST, "1", "99999")
+        )
+
+        assertEquals("99999", chapter.id)
+        assertEquals(
+            (0..29).map { ParsedContentBlock.Text("Paragraph $it") },
+            chapter.blocks
+        )
+    }
+
+    @Test
+    fun parseChapterContentNormalizesFragmentInBaseUrlWhenResolvingQueryNextLink() {
+        val html = """
+            <div id="acontent"><p>First</p></div>
+            <script>var ReadParams={url_next:"?part=2"};</script>
+        """.trimIndent()
+        val chapter = parser.parseChapterContent(
+            chapterId = "101",
+            html = html,
+            baseUrl = "${LinovelibUrls.chapter(LinovelibUrls.HOST, "1", "101")}#section"
+        )
+        assertEquals("101", chapter.nextChapterId)
     }
 
     @Test
@@ -693,6 +793,39 @@ class LinovelibHtmlParserTest {
             val page = requireNotNull(parser.parseListPage(html))
             assertEquals(null, page.nextPageUrl)
         }
+    }
+
+    @Test
+    fun parseChapterContentKeepsInlineTagsOnTheSameLineWhilePreservingBreakAndBlockNewLines() {
+        val html = """
+            <h1 id="atitle">Inline formatting</h1>
+            <div id="acontent">
+              <p>他拿出<span>圣剑</span>斩了下去。</p>
+              <p>Hello <em>brave</em> <span> new</span> <b>world</b>!</p>
+              <p>Word1 <ins>ad</ins> Word2</p>
+              <p>使用<ruby>圣剑<rp>(</rp><rt>Excalibur</rt><rp>)</rp></ruby>与<ruby>强敌<rt>朋友</rt></ruby>战斗。</p>
+              <p>第一行 <br> 第二行</p>
+              <div><p>嵌套一</p><p>嵌套二</p></div>
+              <p>图前<span>强调</span><img src="/files/inline.jpg" /><span>续文</span>图后</p>
+            </div>
+        """.trimIndent()
+
+        val chapter = parser.parseChapterContent("12", html, LinovelibUrls.chapter(LinovelibUrls.HOST, "1", "12"))
+
+        assertEquals(
+            listOf(
+                ParsedContentBlock.Text("他拿出圣剑斩了下去。"),
+                ParsedContentBlock.Text("Hello brave new world!"),
+                ParsedContentBlock.Text("Word1 Word2"),
+                ParsedContentBlock.Text("使用圣剑(Excalibur)与强敌(朋友)战斗。"),
+                ParsedContentBlock.Text("第一行\n第二行"),
+                ParsedContentBlock.Text("嵌套一\n嵌套二"),
+                ParsedContentBlock.Text("图前强调"),
+                ParsedContentBlock.Image("https://www.bilinovel.net/files/inline.jpg"),
+                ParsedContentBlock.Text("续文图后")
+            ),
+            chapter.blocks
+        )
     }
 
     @Test

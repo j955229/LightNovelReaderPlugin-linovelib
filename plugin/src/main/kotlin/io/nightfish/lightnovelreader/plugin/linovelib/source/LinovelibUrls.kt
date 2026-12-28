@@ -1,5 +1,7 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
+import java.net.URI
+
 internal object LinovelibUrls {
     const val HOST = "https://www.bilinovel.net"
 
@@ -46,11 +48,49 @@ internal object LinovelibUrls {
     fun chapter(host: String, bookId: String, chapterId: String): String =
         "$host/novel/$bookId/$chapterId.html"
 
+    data class ChapterPath(val bookId: String, val chapterId: String)
+
+    fun chapterPageUri(url: String): URI = normalizeChapterPort(URI(url.substringBefore('#')))
+
+    // 同一章节链接可能交替省略和写出默认端口。保留原始路径和查询串，避免重复编码。
+    private fun normalizeChapterPort(uri: URI): URI {
+        val isDefault = when (uri.port) {
+            443 -> uri.scheme.equals("https", ignoreCase = true)
+            80 -> uri.scheme.equals("http", ignoreCase = true)
+            else -> false
+        }
+        if (!isDefault || uri.rawUserInfo != null || uri.host == null) return uri
+        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+        return URI("${uri.scheme}://${uri.host}${uri.rawPath}$query")
+    }
+
+    fun resolveChapterLink(base: URI, href: String): URI? {
+        if (href.isBlank()) return null
+        val link = href.trim().substringBefore('#')
+        // 网页锚点不改变正文。只有查询串时，URI.resolve 会丢掉当前文件名。
+        val target = when {
+            link.isEmpty() -> base
+            link.startsWith('?') -> URI(base.toString().substringBefore('?') + link)
+            else -> base.resolve(link)
+        }
+        val origin = normalizeChapterPort(base)
+        return normalizeChapterPort(target).takeIf {
+            it.scheme.equals(origin.scheme, ignoreCase = true) &&
+                it.rawAuthority.equals(origin.rawAuthority, ignoreCase = true)
+        }
+    }
+
+    fun chapterPath(uri: URI): ChapterPath? {
+        val match = CHAPTER_PATH.find(uri.rawPath.orEmpty()) ?: return null
+        return ChapterPath(match.groupValues[1], match.groupValues[2])
+    }
+
     fun cover(host: String, bookId: String): String {
         val directory = bookId.toIntOrNull()?.div(1_000) ?: 0
         return "$host/files/article/image/$directory/$bookId/${bookId}s.jpg"
     }
 
+    private val CHAPTER_PATH = Regex("""/novel/(\d+)/(\d+)(?:_\d+)?\.html$""")
     private val WENKU_PAGE = Regex("""_\d+_0(\.html(?:\?.*)?)$""")
     private val PATH_PAGE = Regex("""/\d+(\.html(?:\?.*)?)$""")
 }

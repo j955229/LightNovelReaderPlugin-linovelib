@@ -8,7 +8,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.Closeable
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import java.net.URLDecoder
 import java.time.Instant
 import java.time.ZoneOffset
@@ -16,10 +20,100 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class LinovelibHttpClientRequestTest {
+    @Test
+    fun searchGetsTwoAttemptsAndOtherPagesGetThreeIncludingTheFirstRequest() = runBlocking {
+        LinovelibHttpTestSite { exchange ->
+            exchange.responseHeaders.add("Retry-After", "0")
+            exchange.respond(503)
+        }.use { site ->
+            val client = site.client()
+            val search = runCatching { client.loadSearchPage("${site.host}/search/Book_2.html") }
+            val details = runCatching { client.loadHtml("${site.host}/details") }
+            val chapter = runCatching { client.loadChapterPage("${site.host}/chapter") }
+            for (result in listOf(search, details, chapter)) {
+                assertEquals(503, (result.exceptionOrNull() as? LinovelibHttpStatusException)?.statusCode)
+            }
+            assertEquals(
+                mapOf("/search/Book_2.html" to 2, "/details" to 3, "/chapter" to 3),
+                site.requests.groupingBy { it.path }.eachCount()
+            )
+        }
+    }
+
+    @Test
+    fun rateLimitWithoutAValidWaitStopsOnceAndDoesNotBlockTheNextPage() = runBlocking {
+        for (header in listOf(null, "-1", "invalid")) {
+            val time = AtomicLong()
+            LinovelibHttpTestSite { exchange ->
+                if (exchange.requestURI.path == "/limited") {
+                    if (header != null) exchange.responseHeaders.add("Retry-After", header)
+                    exchange.respond(429)
+                } else exchange.respond(200, "Next")
+            }.use { site ->
+                val client = clientWithVirtualClock(site.host, time)
+                val failure = runCatching { client.loadHtml("${site.host}/limited") }.exceptionOrNull()
+                assertEquals(429, (failure as? LinovelibHttpStatusException)?.statusCode)
+                assertEquals("Next", client.loadHtml("${site.host}/next"))
+                assertEquals(listOf("/limited", "/next"), site.requests.map { it.path })
+                assertEquals(0L, time.get())
+            }
+        }
+    }
+
+    @Test
+    fun retryableStatusesWithoutAServerWaitOnlyConsumeRegularRequestCredit() = runBlocking {
+        val time = AtomicLong()
+        val arrivals = CopyOnWriteArrayList<Long>()
+        LinovelibHttpTestSite { exchange ->
+            arrivals += time.get()
+            when (arrivals.size) {
+                1 -> exchange.respond(503)
+                2 -> exchange.respond(408)
+                4 -> exchange.respond(425)
+                else -> exchange.respond(200, "Recovered")
+            }
+        }.use { site ->
+            val client = clientWithVirtualClock(site.host, time)
+            assertEquals("Recovered", client.loadHtml("${site.host}/details"))
+            assertEquals("Recovered", client.loadSearchPage("${site.host}/search.html").html)
+            assertEquals(listOf(0L, 0L, 0L, 1_000L, 2_000L), arrivals.toList())
+        }
+    }
+
+    @Test
+    fun searchChapterAndRetryShareOneBudgetAndServerCooldown() = runBlocking {
+        for (status in listOf(429, 503)) {
+            val time = AtomicLong()
+            val arrivals = CopyOnWriteArrayList<Long>()
+            LinovelibHttpTestSite { exchange ->
+                arrivals += time.get()
+                if (arrivals.size == 3) {
+                    exchange.responseHeaders.add("Retry-After", "2")
+                    exchange.respond(status)
+                } else {
+                    exchange.respond(200, searchPage(listOf("1")))
+                }
+            }.use { site ->
+                val client = clientWithVirtualClock(site.host, time)
+                client.loadSearchPage(LinovelibUrls.search(site.host, "Book"))
+                client.loadHtml("${site.host}/details")
+                client.loadChapterPage("${site.host}/chapter")
+                client.loadSearchPage("${site.host}/search/page2")
+                client.loadChapterPage("${site.host}/chapter2")
+                assertEquals(listOf("/search.html", "/details", "/chapter", "/chapter", "/search/page2", "/chapter2"),
+                    site.requests.map { it.path })
+                assertEquals(listOf(0L, 0L, 0L, 2_000L, 2_000L, 3_000L), arrivals.toList())
+            }
+        }
+    }
+
     @Test
     fun searchFollowsTheOriginalQueryAndPaginationWithoutTicketRequests() = runBlocking {
         LinovelibHttpTestSite { exchange ->
@@ -47,6 +141,9 @@ class LinovelibHttpClientRequestTest {
             assertEquals(listOf("/search.html", "/search/Book_2.html", "/search/Book_3.html"), site.requests.map { it.path })
             assertEquals("searchkey=Book", site.requests.first().query)
             assertEquals(3, events.count { it.startsWith("HTTP_OK") })
+            assertTrue(events.filter { it.startsWith("HTTP_OK ") }.all {
+                it.contains("waitMs=") && it.contains("netMs=")
+            })
             assertTrue(events.none { "Book" in it || site.host in it })
         }
     }
@@ -93,8 +190,8 @@ class LinovelibHttpClientRequestTest {
         LinovelibHttpTestSite { exchange ->
             if (exchange.requestURI.path == "/limited") {
                 val attempt = attempts.incrementAndGet()
-                if (attempt == 4) finalRateLimitAt.set(System.nanoTime())
-                exchange.responseHeaders.add("Retry-After", if (attempt == 4) "1" else "0")
+                if (attempt == 3) finalRateLimitAt.set(System.nanoTime())
+                exchange.responseHeaders.add("Retry-After", if (attempt == 3) "1" else "0")
                 exchange.respond(429)
             } else {
                 nextRequestAt.set(System.nanoTime())
@@ -103,18 +200,18 @@ class LinovelibHttpClientRequestTest {
         }.use { site ->
             val client = LinovelibHttpClient(
                 host = site.host, diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
-                requestCoordinator = LinovelibRequestCoordinator(minimumRequestIntervalMillis = 0)
+                requestCoordinator = LinovelibRequestCoordinator(refillIntervalMillis = 0)
             )
             withTimeout(5_000) {
                 val failure = runCatching { client.loadHtml("${site.host}/limited") }.exceptionOrNull()
                 assertTrue(failure is LinovelibHttpStatusException)
                 assertEquals("HTTP 429 for ${site.host}/limited", failure?.message)
-                assertEquals(4, attempts.get())
+                assertEquals(3, attempts.get())
                 assertEquals("Next resource", client.loadHtml("${site.host}/next"))
             }
             val elapsedMillis = (nextRequestAt.get() - finalRateLimitAt.get()) / 1_000_000L
             assertTrue("Next resource started after only $elapsedMillis ms", elapsedMillis >= 950L)
-            assertEquals(listOf("/limited", "/limited", "/limited", "/limited", "/next"), site.requests.map { it.path })
+            assertEquals(listOf("/limited", "/limited", "/limited", "/next"), site.requests.map { it.path })
             assertFalse(client.isOffLineFlow.value)
         }
     }
@@ -152,7 +249,7 @@ class LinovelibHttpClientRequestTest {
                                 retryDelays += message.substringAfter("delayMs=").substringBefore(' ').toLong()
                         }
                     },
-                    requestCoordinator = LinovelibRequestCoordinator(minimumRequestIntervalMillis = 0)
+                    requestCoordinator = LinovelibRequestCoordinator(refillIntervalMillis = 0)
                 )
                 withTimeout(5_000) {
                     assertEquals("Recovered", client.loadHtml("${site.host}/resource"))
@@ -164,7 +261,7 @@ class LinovelibHttpClientRequestTest {
                     retriedAtMillis.get() >= retryAtMillis.get() - 20L
                 )
                 val retryDelay = retryDelays.single()
-                assertTrue("HTTP $status used a delay of $retryDelay ms", retryDelay in 1_001L..2_500L)
+                assertTrue("HTTP $status used a delay of $retryDelay ms", retryDelay in 1_001L..3_000L)
                 assertTrue(
                     "HTTP $status recalculated the date after the status log",
                     statusLoggedAtMillis.get() + retryDelay >= retryAtMillis.get() - 20L
@@ -174,37 +271,246 @@ class LinovelibHttpClientRequestTest {
     }
 
     @Test
-    fun `429 and 503 preserve a final Retry After longer than sixty seconds`() = runBlocking {
+    fun `429 and 503 with long Retry After fast fail without marking offline then resume within wait cap`() = runBlocking {
         for (status in listOf(429, 503)) {
-            val attempts = AtomicInteger()
             val clock = AtomicLong(1_000_000L)
+            val waits = CopyOnWriteArrayList<Long>()
             LinovelibHttpTestSite { exchange ->
                 if (exchange.requestURI.path == "/limited") {
-                    exchange.responseHeaders.add("Retry-After", if (attempts.incrementAndGet() == 4) "120" else "0")
+                    exchange.responseHeaders.set("Retry-After", "120")
                     exchange.respond(status)
                 } else {
                     exchange.respond(200, "Next resource")
                 }
             }.use { site ->
                 val client = LinovelibHttpClient(
-                    host = site.host, diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
-                    requestCoordinator = LinovelibRequestCoordinator(0, clock::get)
+                    host = site.host,
+                    diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
+                    requestCoordinator = LinovelibRequestCoordinator(
+                        refillIntervalMillis = 0,
+                        waitForWindow = {
+                            waits += it
+                            clock.addAndGet(it)
+                        },
+                        clock = clock::get
+                    )
                 )
                 withTimeout(5_000) {
-                    val failure = runCatching { client.loadHtml("${site.host}/limited") }.exceptionOrNull()
-                    assertTrue(failure is LinovelibHttpStatusException)
-                    assertEquals("HTTP $status for ${site.host}/limited", failure?.message)
-                    assertEquals(4, attempts.get())
+                    val firstFailure = runCatching { client.loadHtml("${site.host}/limited") }.exceptionOrNull()
+                    assertTrue(firstFailure is LinovelibHttpStatusException)
+                    assertEquals(status, (firstFailure as LinovelibHttpStatusException).statusCode)
+                    assertEquals("HTTP $status for ${site.host}/limited", firstFailure.message)
+                    assertEquals(1, site.requests.size)
+                    assertTrue(waits.isEmpty())
+                    assertFalse(client.isOffLineFlow.value)
 
-                    clock.addAndGet(60_000L)
-                    assertNull(withTimeoutOrNull(300) { client.loadHtml("${site.host}/next") })
-                    assertEquals("HTTP $status let a new request through at 60 seconds", 4, site.requests.size)
+                    clock.addAndGet(20_000L)
+                    val cooldownFailure = runCatching { client.loadHtml("${site.host}/next") }.exceptionOrNull()
+                    assertTrue(cooldownFailure is LinovelibCooldownActiveException)
+                    assertEquals(100_000L, (cooldownFailure as LinovelibCooldownActiveException).remainingMillis)
+                    assertEquals(1, site.requests.size)
+                    assertTrue(waits.isEmpty())
 
-                    clock.addAndGet(60_000L)
+                    assertFalse(client.checkOffline())
+                    assertFalse(client.isOffLineFlow.value)
+                    assertFalse(client.checkStartupOffline())
+                    assertFalse(client.isOffLineFlow.value)
+                    assertEquals(1, site.requests.size)
+
+                    clock.addAndGet(80_000L)
                     assertEquals("Next resource", client.loadHtml("${site.host}/next"))
+                    assertEquals(listOf(20_000L), waits.toList())
+                    assertEquals(1_120_000L, clock.get())
                 }
-                assertEquals(listOf("/limited", "/limited", "/limited", "/limited", "/next"), site.requests.map { it.path })
+                assertEquals(listOf("/limited", "/next"), site.requests.map { it.path })
                 assertFalse(client.isOffLineFlow.value)
+            }
+        }
+    }
+
+    @Test
+    fun retryAfterHttpDateIsCalibratedByServerDateDespiteSkewedDeviceClock() = runBlocking {
+        val httpDate = DateTimeFormatter.ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US)
+            .withZone(ZoneOffset.UTC)
+        val skewOffsetsSeconds = listOf(-10L * 3_600L, 10L * 3_600L)
+        for (status in listOf(429, 503)) {
+            for (skewSeconds in skewOffsetsSeconds) {
+                val time = AtomicLong(0L)
+                val waits = CopyOnWriteArrayList<Long>()
+                // Raw socket avoids JDK HttpServer overwriting the Date header with local clock.
+                RawHttpResponseServer { attempt ->
+                    if (attempt == 1) {
+                        val serverNow = Instant.now().plusSeconds(skewSeconds).truncatedTo(ChronoUnit.SECONDS)
+                        "HTTP/1.1 $status Test\r\n" +
+                            "Connection: close\r\n" +
+                            "Date: ${httpDate.format(serverNow)}\r\n" +
+                            "Retry-After: ${httpDate.format(serverNow.plusSeconds(5))}\r\n" +
+                            "Content-Length: 0\r\n\r\n"
+                    } else {
+                        val body = "Recovered"
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Connection: close\r\n" +
+                            "Content-Type: text/html; charset=UTF-8\r\n" +
+                            "Content-Length: ${body.length}\r\n\r\n$body"
+                    }
+                }.use { site ->
+                    val client = LinovelibHttpClient(
+                        host = site.host,
+                        diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
+                        requestCoordinator = LinovelibRequestCoordinator(
+                            refillIntervalMillis = 0,
+                            waitForWindow = {
+                                waits += it
+                                time.addAndGet(it)
+                            },
+                            clock = time::get
+                        )
+                    )
+                    assertEquals("Recovered", client.loadHtml("${site.host}/skewed"))
+                    assertEquals(2, site.requests.get())
+                    assertEquals(listOf(5_000L), waits.toList())
+                    assertEquals(5_000L, time.get())
+                    assertFalse(client.isOffLineFlow.value)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun longCooldownErrorResponseSkipsStalledErrorBodyAndRecordsCooldown() = runBlocking {
+        for (status in listOf(429, 503)) {
+            val releaseStalledBody = CountDownLatch(1)
+            val server = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
+            val executor = Executors.newCachedThreadPool()
+            val requests = AtomicInteger()
+            val acceptLoop = executor.submit {
+                while (!server.isClosed) {
+                    val socket = try {
+                        server.accept()
+                    } catch (_: SocketException) {
+                        break
+                    }
+                    executor.submit {
+                        socket.use {
+                            it.soTimeout = 5_000
+                            val reader = it.getInputStream().bufferedReader()
+                            while (!reader.readLine().isNullOrEmpty()) { /* Consume request headers. */ }
+                            requests.incrementAndGet()
+                            val out = it.getOutputStream()
+                            out.write(
+                                (
+                                    "HTTP/1.1 $status Rate Limited\r\n" +
+                                        "Retry-After: 120\r\n" +
+                                        "Content-Type: text/html; charset=UTF-8\r\n" +
+                                        "Transfer-Encoding: chunked\r\n" +
+                                        "Connection: close\r\n\r\n" +
+                                        "4\r\npart"
+                                    ).toByteArray(Charsets.US_ASCII)
+                            )
+                            out.flush()
+                            // Hold the error body open well beyond the fast-fail budget.
+                            releaseStalledBody.await(5, TimeUnit.SECONDS)
+                        }
+                    }
+                }
+            }
+            try {
+                val clock = AtomicLong(1_000_000L)
+                val waits = CopyOnWriteArrayList<Long>()
+                val host = "http://127.0.0.1:${server.localPort}"
+                val client = LinovelibHttpClient(
+                    host = host,
+                    diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
+                    requestCoordinator = LinovelibRequestCoordinator(
+                        refillIntervalMillis = 0,
+                        waitForWindow = {
+                            waits += it
+                            clock.addAndGet(it)
+                        },
+                        clock = clock::get
+                    ),
+                    requestTimeoutMillis = 12_000L
+                )
+
+                val startedAt = System.nanoTime()
+                val firstFailure = withTimeout(2_000) {
+                    runCatching { client.loadHtml("$host/stalled-limited") }.exceptionOrNull()
+                }
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+                assertTrue("Expected LinovelibHttpStatusException, got $firstFailure", firstFailure is LinovelibHttpStatusException)
+                val statusFailure = firstFailure as LinovelibHttpStatusException
+                assertEquals(status, statusFailure.statusCode)
+                assertTrue(statusFailure.cooldownExceeded)
+                assertTrue("Long cooldown response waited ${elapsedMs}ms for stalled error body", elapsedMs < 1_000L)
+                assertEquals(1, requests.get())
+                assertTrue(waits.isEmpty())
+
+                clock.addAndGet(20_000L)
+                val secondFailure = runCatching { client.loadHtml("$host/next") }.exceptionOrNull()
+                assertTrue(secondFailure is LinovelibCooldownActiveException)
+                assertEquals(100_000L, (secondFailure as LinovelibCooldownActiveException).remainingMillis)
+                assertEquals(1, requests.get())
+                assertTrue(waits.isEmpty())
+            } finally {
+                releaseStalledBody.countDown()
+                server.close()
+                executor.shutdownNow()
+                runCatching { acceptLoop.get(2, TimeUnit.SECONDS) }
+            }
+        }
+    }
+
+    @Test
+    fun availabilityProbesReceivingLongCooldownDirectlyDoNotMarkSourceOffline() = runBlocking {
+        for (status in listOf(429, 503)) {
+            for (startupProbe in listOf(true, false)) {
+                val clock = AtomicLong(1_000_000L)
+                val waits = CopyOnWriteArrayList<Long>()
+                val attempts = AtomicInteger()
+                LinovelibHttpTestSite { exchange ->
+                    if (attempts.incrementAndGet() == 1) {
+                        exchange.responseHeaders.set("Retry-After", "120")
+                        exchange.respond(status)
+                    } else {
+                        exchange.respond(200, "Recovered")
+                    }
+                }.use { site ->
+                    val client = LinovelibHttpClient(
+                        host = site.host,
+                        diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
+                        requestCoordinator = LinovelibRequestCoordinator(
+                            refillIntervalMillis = 0,
+                            waitForWindow = {
+                                waits += it
+                                clock.addAndGet(it)
+                            },
+                            clock = clock::get
+                        )
+                    )
+
+                    val offline = if (startupProbe) client.checkStartupOffline() else client.checkOffline()
+                    assertFalse("Direct HTTP $status long cooldown marked source offline (startup=$startupProbe)", offline)
+                    assertFalse(client.isOffLineFlow.value)
+                    assertEquals(1, site.requests.size)
+                    assertTrue(waits.isEmpty())
+
+                    clock.addAndGet(20_000L)
+                    val cooldownFailure = runCatching { client.loadHtml("${site.host}/chapter") }.exceptionOrNull()
+                    assertTrue(cooldownFailure is LinovelibCooldownActiveException)
+                    assertEquals(100_000L, (cooldownFailure as LinovelibCooldownActiveException).remainingMillis)
+                    assertFalse(client.checkOffline())
+                    assertFalse(client.checkStartupOffline())
+                    assertFalse(client.isOffLineFlow.value)
+                    assertEquals(1, site.requests.size)
+
+                    clock.addAndGet(80_000L)
+                    assertEquals("Recovered", client.loadHtml("${site.host}/chapter"))
+                    assertEquals(listOf(20_000L), waits.toList())
+                    assertEquals(1_120_000L, clock.get())
+                    assertEquals(2, site.requests.size)
+                    assertFalse(client.isOffLineFlow.value)
+                }
             }
         }
     }
@@ -234,10 +540,12 @@ class LinovelibHttpClientRequestTest {
             assertEquals("zh-CN,zh;q=0.9,en;q=0.7", normal.headers["accept-language"])
             assertEquals("*/*", normal.headers["accept"])
             assertFalse(normal.headers.containsKey("cache-control"))
+            assertFalse(normal.headers.containsKey("pragma"))
             val content = site.requests[1]
             assertTrue(content.headers.getValue("user-agent").contains("Chrome/135.0.0.0"))
             assertEquals("${site.host}/", content.headers["referer"])
             assertEquals("no-cache", content.headers["cache-control"])
+            assertFalse(content.headers.containsKey("pragma"))
             assertEquals(mapOf("session" to "normal", "night" to "0"), content.cookies)
             assertEquals(mapOf("session" to "normal", "night" to "1", "chapter" to "read"), site.requests[2].cookies)
         }
@@ -284,7 +592,7 @@ class LinovelibHttpClientRequestTest {
 
     @Test
     fun `HTTP failures retain status and preserve retry counts without changing availability`() = runBlocking {
-        for ((status, attempts) in listOf(403 to 1, 404 to 1, 429 to 4, 500 to 4)) {
+        for ((status, attempts) in listOf(403 to 1, 404 to 1, 429 to 3, 500 to 3)) {
             val events = CopyOnWriteArrayList<String>()
             LinovelibHttpTestSite { exchange ->
                 if (status == 429) exchange.responseHeaders.add("Retry-After", "0")
@@ -297,11 +605,7 @@ class LinovelibHttpClientRequestTest {
                 assertEquals(attempts, site.requests.size)
                 val retries = events.filter { it.startsWith("HTTP_RETRY") }
                 assertEquals(attempts - 1, retries.size)
-                if (status == 500) {
-                    listOf(1_000, 2_000, 4_000).forEachIndexed { index, delay ->
-                        assertTrue(retries[index].contains("delayMs=$delay"))
-                    }
-                }
+                assertTrue(retries.all { it.contains("delayMs=0") })
                 assertFalse(client.isOffLineFlow.value)
             }
         }
@@ -326,7 +630,7 @@ class LinovelibHttpClientRequestTest {
                 assertFalse(client.isOffLineFlow.value)
                 assertTrue(client.checkOffline())
                 assertTrue(client.isOffLineFlow.value)
-                assertEquals(if (status == 404) 1 else 4, site.requests.size)
+                assertEquals(if (status == 404) 1 else 3, site.requests.size)
                 assertTrue(observedStates.none { it })
                 client.loadHtml("${site.host}/success")
                 assertFalse(client.isOffLineFlow.value)
@@ -344,11 +648,11 @@ class LinovelibHttpClientRequestTest {
             LinovelibHttpTestSite { it.close() }.use { site ->
                 val client = site.client(LinovelibDiagnostics { _, _, message, _ -> events += message })
                 assertTrue(runCatching { client.loadHtml("${site.host}/resource") }.exceptionOrNull() is IOException)
-                assertEquals(3, events.count { it.startsWith("HTTP_RETRY") })
+                assertEquals(2, events.count { it.startsWith("HTTP_RETRY") })
                 assertFalse(client.isOffLineFlow.value)
                 events.clear()
                 assertTrue(client.checkOffline())
-                assertEquals(3, events.count { it.startsWith("HTTP_RETRY") })
+                assertEquals(2, events.count { it.startsWith("HTTP_RETRY") })
                 assertTrue(client.isOffLineFlow.value)
             }
         }
@@ -359,7 +663,7 @@ class LinovelibHttpClientRequestTest {
         val events = mutableListOf<String>()
         val client = LinovelibHttpClient(
             host = "not-a-url", diagnostics = LinovelibDiagnostics { _, _, message, _ -> events += message },
-            requestCoordinator = LinovelibRequestCoordinator(minimumRequestIntervalMillis = 0)
+            requestCoordinator = LinovelibRequestCoordinator(refillIntervalMillis = 0)
         )
         assertTrue(runCatching { client.checkOffline() }.exceptionOrNull() is IllegalArgumentException)
         assertFalse(client.isOffLineFlow.value)
@@ -379,6 +683,36 @@ class LinovelibHttpClientRequestTest {
             first.loadHtml("${site.host}/plain")
             assertTrue(site.requests[1].cookies.isEmpty())
             assertEquals(mapOf("owner" to "first"), site.requests[2].cookies)
+        }
+    }
+
+    private class RawHttpResponseServer(respond: (Int) -> String) : Closeable {
+        private val server = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
+        private val executor = Executors.newSingleThreadExecutor()
+        val requests = AtomicInteger()
+        val host = "http://127.0.0.1:${server.localPort}"
+        private val worker = executor.submit {
+            while (!server.isClosed) {
+                val socket = try {
+                    server.accept()
+                } catch (failure: SocketException) {
+                    if (server.isClosed) break else throw failure
+                }
+                socket.use {
+                    it.soTimeout = 5_000
+                    val reader = it.getInputStream().bufferedReader()
+                    while (!reader.readLine().isNullOrEmpty()) { /* Consume request headers. */ }
+                    val output = it.getOutputStream()
+                    output.write(respond(requests.incrementAndGet()).toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                }
+            }
+        }
+
+        override fun close() {
+            server.close()
+            executor.shutdown()
+            worker.get(5, TimeUnit.SECONDS)
         }
     }
 }

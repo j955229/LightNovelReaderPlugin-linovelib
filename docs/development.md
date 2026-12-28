@@ -36,7 +36,7 @@
 | JVM 测试 XML | `plugin/build/test-results/testDebugUnitTest/` |
 | Release lint 报告 | `plugin/build/reports/lint-results-release.html` |
 
-`assembleDebug` 和 `assembleRelease` 自动执行对应的 `verifyDebugHostAbi` / `verifyReleaseHostAbi`。这些任务检查插件类和 DEX 中的已知不兼容引用，包括 Route、协程同步 API 与部分 Base64 API；它们不读取实际宿主 APK，也不证明全部运行时接口兼容。
+`assembleDebug` 和 `assembleRelease` 自动执行对应的 `verifyDebugHostClassAbi` / `verifyReleaseHostClassAbi`（类阶段）和 `verifyDebugHostAbi` / `verifyReleaseHostAbi`（DEX 阶段）。这些任务检查插件类和打包 DEX 中的已知不兼容引用（包括 Route、协程同步 API 与部分 Base64 API），并确保宿主注解扫描前缀（`io.nightfish.lightnovelreader.plugin.linovelib`）下的类不直接继承或引用 API 30+ 平台类（如 `Toast.Callback`，相关兼容助手隔离在 `io.nightfish.lightnovelreader.compat.linovelib` 并确认打入 DEX）；它们不读取实际宿主 APK，也不证明全部运行时接口兼容。
 
 APK 校验通过 AGP 的当前变体产物元数据取得全部输出，不按文件修改时间挑选 APK。缺少元数据、输出为空或任一所列产物无法通过校验时，构建失败；输出目录中的其他旧文件不参与选择。
 
@@ -53,7 +53,7 @@ APK 校验通过 AGP 的当前变体产物元数据取得全部输出，不按�
 | 测试 | 入口 | 覆盖范围 |
 | --- | --- | --- |
 | JVM 测试 | `:plugin:testDebugUnitTest` | 解析、分页取消和隔离、本地 HTTP 服务、元数据淘汰、迁入规则等 |
-| Android 宿主测试 | [run-host-tests.py](../scripts/run-host-tests.py) | 实际 Android / API 3 类型下的回调分发、书籍映射、搜索与元数据组合，以及迁入正文和日期兼容 |
+| Android 宿主测试 | [run-host-tests.py](../scripts/run-host-tests.py) | 实际 Android / API 3 类型下的回调分发、书籍映射、搜索与元数据组合、插图连接取消，以及迁入正文和日期兼容 |
 | Android 控件测试 | `./gradlew :plugin:connectedUiAndroidTest` | 在连接的设备上检查验证码框和输入法的文本类型、自动填充提示和输入法学习标记 |
 
 `*HostTest` 与普通单测一起编译，但从 Gradle 的 JVM 测试执行中排除，因为它们需要真实 Android `Uri` 和宿主类型。只运行 JVM 测试不会执行这部分用例。
@@ -88,7 +88,9 @@ python3 scripts/run-host-tests.py --serial emulator-5556 --no-build
 - `LinovelibSearchWindowTest` 覆盖前后台切换、刚启用时的窗口复用、取消和停用。`LinovelibHostDataSourceHostTest` 检查重新启用后只切换同 ID 的搜索入口，已有书单和详情仍可使用。
 - 发起搜索后立即按 Home，等原站图片返回再切回阅读器。确认自动弹窗，旋转屏幕后仍可验证且没有重新取图。取消后再切一次，确认不会重新弹窗。保持阅读器进程不变，在设置里停用并启用插件，检查已加载的首页“更多”、搜索验证和关键词搜索。分别在停用前和重新启用后首次打开详情，检查两种顺序下的作者书单。
 - 原站联测时，用同签名插件覆盖安装，启用后彻底重开阅读器。搜索第一个关键词并手动验证，确认不用再次点击搜索即可出结果。换一个关键词检查实际分页和免验证，避开相同关键词的 30 秒结果缓存。到期后再次搜索，确认可以重验或取消。只记录页面类型和结果数量，不记录验证码、验证图片地址或 Cookie。
-- HTTP：`LinovelibHttpClientTest`、`LinovelibHttpClientRequestTest`、`LinovelibChapterHttpTest`、`LinovelibChapterRedirectTest`。
+- `LinovelibRequestCoordinatorTest` 验证共享额度、冷却、取消和队列顺序。`LinovelibHttpClientRequestTest`、`LinovelibSearchVerificationTest` 和 `LinovelibChapterHttpTest` 用本地 HTTP 服务验证不同入口和重试共用额度。另见 `LinovelibHttpClientTest`、`LinovelibChapterRedirectTest`。
+- [LinovelibChapterResumeTest](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibChapterResumeTest.kt) 覆盖章节续取、书号隔离、补取次数和异常跳转。`LinovelibStoredImageTest` 验证慢图取消和图床冷却，[LinovelibImageCancellationHostTest](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibImageCancellationHostTest.kt) 在 Android 上通过本机服务确认下载连接断开。
+- 段落排序规则同步由 [LinovelibParagraphOrderRulesTest](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibParagraphOrderRulesTest.kt)（使用实测脚本夹具 [0k7t7iag-rules.js](../plugin/src/test/resources/js/0k7t7iag-rules.js)）与 `LinovelibParagraphOrderTest` 覆盖。
 - 元数据与映射：`LinovelibMetadataStoreTest`、`LinovelibBookDetailsTest`、`LinovelibBookDetailsHostTest`、`LinovelibBookMappingHostTest`、`LinovelibMetadataFlowHostTest`。
 - 迁入：`MigrationPlannerTest`、`MigrationSnapshotCodecTest`、`MigrationReceiptTest`、`MigrationMessagesTest`、`LinovelibMigrationSessionTest` 等覆盖规则、归属、凭据、用户提示与会话；`MigrationBodyHostTest` 覆盖实际宿主正文及日期。快照夹具位于 `plugin/src/test/resources/migration/`。
 
@@ -109,7 +111,54 @@ JVM 和宿主测试位于 [plugin/src/test](../plugin/src/test)，控件测试�
 
 每轮使用独立证据目录，保存实际报告、必要日志及数据摘要。设备专用实验脚本和原始数据库不作为公开构建依赖；已有结果与未覆盖范围见 [最近验收基线](#最近验收基线) 和 [已知验证边界](#已知验证边界)。
 
+## 请求调度与分页实验
+
+以下是 2026 年 12 月 23 至 24 日在 [网页请求调度与按需分页方案](request-scheduling.md) 实现前的对照实验。实验环境为 Pixel 9 模拟器、Android 17（API 37）、官方阅读器 `1.2.4 / 10204004`（插件 API 3）。宿主源码以 `upstream/release/1.2.4` 的 `b54c1ab` 为准。插件基于 `2fc5e56` 及当时工作区的搜索验证码改动。下文用 SHA-256 前 12 位区分包。实现后的结果见 [本轮验证](#2026-年-12-月-24-日请求调度与按需分页)。
+
+### 原站搜索对照
+
+在官方阅读器中分别点一次搜索，不滚动，观察到 `Re` 仍自动取完三页。另用官方宿主 APK（`ca687aa400ee`）和同一 Debug 插件（`5430d30c30b8`）在独立测试进程对照固定间隔与零间隔，两组均保留串行和冷却。每词每组一次，计时到插件交付首本为止，不包括封面显示。
+
+| 场景 | 搜索相关请求 | 固定间隔 1,200 毫秒 | 零间隔 |
+| --- | --- | ---: | ---: |
+| `Fate` 首次验证 | 搜索页、验证图、提交表单 | 3.136 秒 | 2.199 秒 |
+| `SAO` 跳转 | 搜索页、详情页 | 1.909 秒 | 1.458 秒 |
+| `Re` 多页搜索 | 三页共 89 本，首本来自第一页 | 0.710 秒 | 0.756 秒 |
+
+每组各 8 次搜索相关请求，无重试、429 或 503。`Re` 取完三页分别用时 3.122 秒和 2.234 秒，首本未观察到提速。样本不足以确定原站限流阈值，也不能把零间隔耗时当作令牌桶上线后的实测结果。
+
+### 令牌容量与补充速度推算
+
+用零间隔组的相邻请求开始时间差回放，假设每次搜索开始时额度充足，且无其他任务。`Fate` 的两段间隔约为 711 和 720 毫秒，`Re` 两段约为 755 和 718 毫秒，`SAO` 只有两次请求。分别按 1,000 和 1,200 毫秒的补充周期回放时，容量为 2 就能让三个样本各自完成搜索，无需额外等待。
+
+下表是 **限速额外增加的等待时间** 的离线推算结果。每个场景从满额开始，串行请求每次耗时 700 毫秒，期间没有后台任务、缓存命中或重试。
+
+搜书后打开章节时，搜索页、验证图、表单提交、简介和目录各占 1 次请求，随后逐页取正文。选书和选章前各停留 500 毫秒，全程共用额度。直接打开章节时只计算正文请求。假设原站把短章分成 2 页、长章分成 6 页。
+
+| 容量 | 补充周期 | 搜书后开短章（7 次） | 直接开长章（6 次） | 搜书后开长章（11 次） |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 1,200 毫秒 | 800 毫秒 | 1,300 毫秒 | 2,800 毫秒 |
+| 3 | 1,200 毫秒 | 0 | 100 毫秒 | 1,600 毫秒 |
+| 2 | 1,000 毫秒 | 0 | 500 毫秒 | 1,000 毫秒 |
+| 3 | 1,000 毫秒 | 0 | 0 | 0 |
+
+首轮选择 **容量 3，每秒补 1 个** 的方案。以最后一列为例，前 10 次联网和两次停留共用时 8 秒。期间补回 8 个令牌，加上初始的 3 个，正好够发出全部 11 次请求。若每 1,200 毫秒补 1 个，第 11 次请求要到第 9.6 秒才能开始。实际等待还会随网速、停留时间和其他任务变化。
+
+### 离线分页与宿主行为
+
+- **普通搜索。** 独立测试应用（`f826f54a1990`）复用官方搜索列表逻辑，使用等高简化书卡，每页 30 本，后续页延迟 700 毫秒。三种手势、两种触发位置各测 3 次。以第 30 本触发时，可见末项常为第 29 本。慢滑到页尾未停顿，分段快滑停顿 463 至 489 毫秒。第 27 本触发可减少停顿，但停在第 27 本就退出时也会多取一页。原型只对至少 12 本的页面启用等待，短页仍需单独验证。
+- **展开书单。** 独立测试应用（`673599e2cc6e`）保留宿主的两个列表头和页尾判断，使用插件的展开书单数据源。从相同位置滑动 1,500 像素，用时 540 毫秒，第二页延迟 700 毫秒。两组都收到两次通知。原逻辑共加载 90 本，合并同页通知后共 60 本。继续滑到第二页末尾仍能加载第三页。实验只验证重复通知的影响，实际触发频率取决于布局和滑动速度。
+- **书架和关联书单。** 使用官方 APK 的运行时类型及本地样本，按宿主缓存逻辑模拟 12 本书，其中 3 本要查目录。首次调用网页加载器 15 次，立即重复为 0 次。两份详情样本的作者和标签均有直链。人为移除直链后，关联搜索在没有翻页通知时也取完三页。计数不含封面，未使用真实书架访问原站。
+- **章节。** 本地 HTTP 服务每页延迟 150 毫秒，第一章一页、第二章两页，模拟宿主章间等待 1.5 秒。固定间隔和零间隔各测两轮。等待结束后 3 至 8 毫秒内服务收到下一章请求。章内两页的请求到达间隔分别为 1,207 至 1,208 毫秒和 165 至 167 毫秒。两层等待不能简单相加。
+
 ## 最近验收基线
+
+### 2026 年 12 月 27 日网页请求限速
+
+保留[共享令牌桶和服务器冷却](request-scheduling.md#同一客户端共用-3-个令牌)。改动前在模拟器读取两章各 9 页的正文，额外的预测等待都出现在最后一页。把四组实测网络耗时分别交给两种方案在本机回放，每组做 4 次配对，去掉预测等待后各组整章耗时中位数缩短约 2.5 至 4.6 秒。模拟批量缓存时，提前等待有时能减少重试。原站样本不足以估计批量缓存的限流频率。
+
+- 修改后用本机 HTTP 服务连续取 12 页，每页延迟 550 毫秒。两次均在约第 6 秒发出第 9 页请求，约 9.56 秒取齐正文。另按本章 9 页、上一章 2 页、下一章 4 页的顺序取页，下一章第 3 页返回 HTTP 429 并要求等待 10 秒。两次均等满后只重试该页，正文完整且没有重复。
+- 使用 Pixel 9 模拟器、Android 17（API 37）、官方阅读器 `1.2.4 / 10204004` 和 Debug 插件 `2.2.4 / 40`（SHA-256 前缀 `78e4dce22f44`）在独立宿主测试进程读取书号 `3338` 的章节 `169312`。9 页均返回 HTTP 200，调度等待共 0 毫秒，正文与改动前的校验值一致。未计入插图下载和界面绘制，未替换已安装的插件。
 
 ### 2026 年 12 月 27 日文库主题分组
 
@@ -118,6 +167,89 @@ JVM 和宿主测试位于 [plugin/src/test](../plugin/src/test)，控件测试�
 - Debug 构建、宿主兼容性检查、428 项 JVM 测试和 128 项实际宿主测试通过。筛选测试覆盖 60 项顺序、两组互斥、恢复“不限”、保留出版社和排序、详情页主题直链。
 - 竖屏下，两组各 30 个主题和“不限”均可见，取消和应用按钮都能点击。依次应用“恋爱”“推理”“异能”“同人”，每次另一组都显示“不限”，书单请求的主题编码依次为 `64`、`97`、`131`、`333`。在“主题2”应用“不限”后恢复默认书单。未覆盖小屏、横屏和大字号。
 - 在“主题1”已选“异能”时，进入“主题2”点“同人”再取消。书单和文字保持原值，但“主题2”仍带勾。重新打开弹窗时实际选中“不限”。在出版社选择“讲谈社”再取消也能复现多余的勾选。
+
+### 2026 年 12 月 24 日正文截断识别与详情刷新
+
+版本仍为 `2.2.3 / 39`。Debug 包 SHA-256 前缀为 `8880d0e96c3e`，未签名 Release 为 `e3f3435bcc0b`。在 Pixel 9 模拟器、Android 17（API 37）上用独立测试进程加载官方阅读器 `1.2.4 / 10204004` 和 Debug 插件。未替换阅读器中已安装的插件，未发布。
+
+- `./gradlew --offline --console=plain :plugin:testDebugUnitTest :plugin:assembleDebug :plugin:assembleRelease :plugin:lintRelease` 通过。363 项 JVM 测试全部通过，两个构建的宿主兼容性检查通过，Release lint 有 15 条警告、无错误。Debug 包通过 `apksigner verify`。`python3 scripts/run-host-tests.py --serial emulator-5554 --no-build` 通过 119 项。
+- [章节补取测试](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibChapterHttpTest.kt) 和 [解析测试](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibHtmlParserTest.kt) 覆盖简繁体提示、尾部空段、换行和空格。提示后还有普通文字段或插图段时不会误补。[详情回退测试](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibBookDetailsHostTest.kt) 覆盖本地有记录、确认无记录、查询异常、取消，以及列表查过后才保存详情的情况。
+- 另通过官方宿主的缓存入口对照旧包 `6cbaad9b1f1a` 和新包。本地服务让正文第 2 页先返回失败提示和空段，再返回完整结尾。旧包重开仍是残章。新包只补第 2 页，重开命中完整章节。两次都给残页时，新包返回空章，恢复后重开能拿到完整正文。
+- 用测试数据使一条详情缓存提前过期，保留 6 小时配置。刷新失败后，旧包在网络恢复时仍命中旧值。新包在断网、详情页无效或本地读取异常时均返回空结果，下一次能取到新详情并正常缓存。实验使用内存中的本地记录，未操作阅读器数据库或界面。
+- 另做 1 次原站正常访问。书号 `3338` 的详情和序章 `169311` 均成功，正文 4 页，合计 13,916 个文本字符和 1 个图片块。重开未增加网页请求。此次没有重试、补取或图片下载错误，原站未触发上述故障。
+
+### 2026 年 12 月 24 日网页重试
+
+版本仍为 `2.2.3 / 39`。Debug 包 SHA-256 前缀为 `6cbaad9b1f1a`，未签名 Release 为 `19fbbfe53a50`。在 Pixel 9 模拟器、Android 17（API 37）的独立测试进程中加载官方阅读器 `1.2.4 / 10204004` 和 Debug 插件。未替换阅读器里的插件，未发布。[重试次数与等待规则](request-scheduling.md#每个请求的尝试次数) 按每个请求计算，包含首次发送。
+
+- `./gradlew --offline --console=plain :plugin:testDebugUnitTest :plugin:assembleDebug :plugin:assembleRelease :plugin:lintRelease` 通过。JVM 测试 361 项通过，两个构建的宿主兼容性检查通过，Release lint 有 19 条警告、无错误。Debug 包通过 `apksigner verify`。`python3 scripts/run-host-tests.py --serial emulator-5554 --no-build` 通过 116 项。
+- 另用临时用例在模拟器上回放 10 项。搜索第 2 页先返回 503 再成功时，收到 60 本书，第一页只请求一次。第 2 页连续两次失败时，保留前 30 本。重新搜索能取齐 60 本，再搜命中完整缓存。详情和目录连续两次失败后都能在第三次恢复。
+- 本地服务在搜索最后一次尝试分别返回 429、503 和 1 秒等待指令。下一次网页请求分别在 1,004 和 1,006 毫秒后发出。章节第 2 页遇到无等待指令的 429 时只请求一次，重新打开能从第 2 页继续。另测第 5 页有 10 秒等待指令的 429，取消后续取，两次请求相隔 10,004 毫秒，前 4 页没有重取。
+- 对保留域名 `.invalid` 的解析失败，旧包 `e419e6178181` 尝试 4 次，新包只尝试 1 次。普通网页失败不影响在线状态，主动检查失败标记离线。此项只核对重试次数和状态，未用域名解析耗时估算原站速度。
+- 另做 1 次原站正常访问检查。搜索 `Re` 取到首屏 30 本，涉及 3 次成功请求。书号 `3338` 的详情和目录均非空，合计 5 次成功请求、无重试。没有对原站施压触发 429，也未用该包操作阅读器界面或执行整书下载。
+
+### 2026 年 12 月 24 日章节续取与插图取消
+
+版本仍为 `2.2.3 / 39`。Debug 包 SHA-256 前缀为 `e419e6178181`，未签名 Release 为 `16e81a18a982`。使用 Pixel 9 模拟器、Android 17（API 37）和官方阅读器 `1.2.4 / 10204004`。通过独立测试进程加载官方 APK 和 Debug 插件，未替换阅读器里的插件，未发布。
+
+- `./gradlew --offline --console=plain :plugin:testDebugUnitTest :plugin:assembleDebug :plugin:assembleRelease :plugin:lintRelease` 通过。JVM 测试 354 项通过，两个构建的宿主兼容性检查通过，Release lint 有 19 条警告、无错误。Debug 包通过 `apksigner verify`。
+- `python3 scripts/run-host-tests.py --serial emulator-5554 --no-build` 通过 116 项。在等待图片响应头和只收到半张图片时分别取消，取章方在 1 秒内退出，本地服务确认连接关闭。
+- 另用临时测试在模拟器上回放 5 个场景。通过官方宿主的默认优先级入口请求一章，在第 2 页前取消，穿插另一章后再读，只补第 2 页。两张插图中第一张已保存、第二张卡住时取消，排队的另一章能在慢图发完前返回。恢复后只请求第二张图，宿主拿到顺序正确的正文、图片和前后章编号，再读能命中宿主缓存。
+- 在 9 页样本的第 5 页返回 429 和 `Retry-After: 10`，冷却期间取消并重新打开。第 5 页两次请求实际相隔 10,003 毫秒，其余 8 页各请求一次。另用 9 本书的相同章号验证最早一条进度被淘汰，其余进度相互独立，超过 30 秒后重新取首页。
+
+以上请求来自本地服务。此次没有测原站耗时、阅读界面手势、整书缓存或 EPUB 导出。正文网页仍使用原有的阻塞请求，插图的取消响应时间不能套用到正在收取的网页。
+
+### 2026 年 12 月 24 日正文分页、单页补取与插图下载
+
+版本仍为 `2.2.3 / 39`，未发布。Debug 包 SHA-256 前缀为 `a59e87d4179a`，未签名 Release 为 `4359a6100ac0`。在 Pixel 9 模拟器上使用 Android 17（API 37）和官方阅读器 `1.2.4 / 10204004`（`ca687aa400ee`），通过插件管理页安装并启用最终 Debug 包。
+
+- `./gradlew --offline --console=plain :plugin:testDebugUnitTest :plugin:assembleDebug :plugin:assembleRelease :plugin:lintRelease` 通过。JVM 测试 344 项全部通过，包含本轮新增的 15 项。两种构建的宿主兼容性检查通过，Release lint 有 19 条警告，无错误。
+- `python3 scripts/run-host-tests.py --serial emulator-5554 --no-build` 使用官方 APK 的运行时类型，115 项全部通过。
+- `apksigner verify --print-certs` 校验最终 Debug 包通过。官方阅读器在加载旧包和最终包时都记录了公钥编码警告，两次均能启用插件。本轮没有验证正式签名覆盖升级。
+- [分页与补取测试](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibChapterHttpTest.kt) 覆盖相对链接、重定向、循环、跨书链接和损坏的导航地址。用本地 HTTP 服务模拟正文末段的加载失败提示，确认只补出错页。该轮旧包的补取与 429 等重试合计每页最多尝试 4 次，[网页重试调整后](#2026-年-12-月-24-日网页重试) 为 3 次。另用同一组 4 章共 23 页的模拟数据对照，完整路径下修改前后的正文与前后章编号一致。只给文件名时，修改前丢失前后章编号，修改后与完整路径一致。
+- 在本地重放 9 页章节时，正常情况两版均请求 9 次。第 6 页仅首次出现加载失败提示时，旧版失败后由测试程序重新取整章，合计 15 次。新版只重复第 6 页，共 10 次。第 6 页持续返回该提示时，新版第 7 次请求后停止，本次取章失败。该对照没有运行宿主的后台补章任务。
+- [插图测试](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibStoredImageTest.kt) 让第一张图保持等待，确认第三张能先开始，同时最多下载两张。另用本机模拟下载器，每轮 6 张图、7 处引用，检查顺序和去重。第一张等待 360 毫秒、其余各等 60 毫秒时，5 轮耗时中位数由 498 降到 367 毫秒。全部等待 60 毫秒时，两版中位数均为 200 毫秒。这些数据只反映本机模拟的图片处理时间。
+
+最终包在《魔女与猎犬》（书号 `3338`）中显示插图，连续滚动可进入序章正文。插图章、序章、预读的第一章分别取到 1、4、9 个网页，记录了 12、1、1 个图片块，前后章编号连续。这次 14 个正文网页均返回 HTTP 200，未遇到原站正文加载失败提示。设备上已有图片缓存，未测冷启动下载提速、整书缓存或 EPUB 导出。
+
+滚动阅读时，本轮较早的测试包 `455a31368e9c` 在插图章中段点“下一章”未见切换。通过目录选第一章后先停在序章末尾，继续滑动能进入第一章。旧包 `039f15e61148` 从第一章点“下一章”也先停在原章的 100%，继续滑动能进入第二章。两次所在章节和阅读进度不同，尚未确定按钮表现的原因。旧包预读第二章时遇到两次 429，均记录了 10 秒等待，最终取齐 9 页。
+
+### 2026 年 12 月 24 日插图冷却与队列交接
+
+在下方请求调度与按需分页的工作区上继续修改，版本仍为 `2.2.3 / 39`。Debug 包 SHA-256 前缀为 `ce273729b141`，未签名 Release 为 `2bcfa9a0dafb`。使用 Pixel 9 模拟器、Android 17（API 37）和官方阅读器 1.2.4 的运行时类型。未覆盖安装阅读器内的插件，未访问原站或发布。
+
+- `:plugin:testDebugUnitTest` 通过 329 项，官方 APK 宿主测试通过 115 项，独立 `:plugin:connectedUiAndroidTest` 通过 3 项验证码相关检查。Debug、Release 构建与宿主兼容性检查通过，Release lint 有 19 条警告，无错误。
+- [插图下载测试](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibStoredImageTest.kt)覆盖 429 和 503 的 HTTP 日期、重定向目标等待以及最后一次失败后的同域名冷却。另用本机服务检查，取消等待没有清除同图床的截止时间，换域名不受该冷却影响。
+- [队列测试](../plugin/src/test/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibRequestCoordinatorTest.kt)验证释放后不等计时器就能交接，下一位在恢复前取消也不占用令牌。原有顺序、串行、令牌补充和冷却测试继续通过。
+
+另在官方 APK 与新 Debug 包上跑了 20 项独立对照和回归，包含上述队列测试的设备复跑，不累加到仓库测试总数。
+
+| 本机对照 | 修改前 | 修改后 |
+| --- | --- | --- |
+| 图床首次返回 503 并指定等待 2 秒，两次请求到达的间隔 | 503 毫秒 | 2,002 毫秒 |
+| 关闭令牌等待，首个请求占用 1 至 25 毫秒，75 次交接的中位数 | 15.514 毫秒 | 0.039 毫秒 |
+| 使用当前令牌规则，8 个请求同时排队，每个占用 100 毫秒 | 5.102 秒 | 5.108 秒 |
+
+503 缺少或给出无效等待值时，实测间隔分别为 503 和 517 毫秒。明确给出 0 秒时为 1 毫秒。队列另测了 3,200 个有序排队任务和 2,000 个交接时取消的任务，均保持串行并能继续处理后续请求。计时只代表本机样本。整批耗时仍受令牌限制，未测耗电量、原站图片恢复率或真实 EPUB 导出。
+
+**章节与缓存的设计依据。** 先前在同一官方宿主类型环境中用构造网页验证过，101 页章节只返回前 100 页时仍被缓存。用外层循环模拟 8 轮补章，若只改为空章，共调用取页器 800 次。另用测试时间戳模拟缓存过期，详情失败回退后立刻重查，仍命中旧值。未运行完整的后台任务或写入用户数据库。处理建议见[章节触顶处理方案](request-scheduling.md#章节触顶处理方案)和[追更与缓存](request-scheduling.md#追更与缓存)。
+
+### 2026 年 12 月 24 日请求调度与按需分页
+
+插件基于 `2fc5e56` 及工作区已有的搜索验证码改动，版本仍为 `2.2.3 / 39`，未发布。实测使用 Pixel 9 模拟器、Android 17（API 37）和官方阅读器 `1.2.4 / 10204004`（`ca687aa400ee`）。网页请求串行，令牌上限 3 个，每 1,000 毫秒补 1 个。
+
+**阅读器实测**
+
+- 最终 Debug 包 `039f15e61148` 经文件选择器覆盖安装，启用并重启阅读器。搜索 `Re`，从插件开始搜索到识别首批 30 本耗时 1.671 秒，含 3 次请求，不含封面和界面绘制。首屏停留约 25 秒未取第二页。两次滑到页尾分别显示 60 本和 89 本，继续滑动没有新请求。约 19 秒后重搜命中完整缓存，直接显示 89 本。
+- 前一轮 Debug 包 `f86f98468e80` 使用相同调度参数。文库展开后第一次滑到页尾只取第二页，停留约 7 秒未继续请求，再滑才取第三页。普通搜索点进书籍、打开章节再返回列表，仍能从 30 本追加到 60 本。最终包另修正了无效分页链接和关联书单重复项等边界情况。
+- 该轮打开的章节共 9 个网页，插件耗时 6.563 秒，合并 34,063 个文本字符。宿主随后预取上一章 2 页、下一章 4 页。下一章第 3 页收到一次 HTTP 429，日志记录等待 10 秒，约 10.56 秒后该页重试成功，下一章最终取齐 4 页。未记录响应头原文。单次样本无法判断原站阈值或限流概率变化。冷却会影响同一客户端后续的前台请求。
+
+**自动化与离线检查**
+
+- `:plugin:testDebugUnitTest` 通过 327 项，`python3 scripts/run-host-tests.py --serial emulator-5554` 在官方 APK 类型环境中通过 115 项，`:plugin:connectedUiAndroidTest` 通过 3 项验证码相关检查。Debug 和未签名 Release 构建通过，`:plugin:lintRelease` 有 19 条警告，无错误。
+- 本地 HTTP 服务按每次 700 毫秒回放搜索、详情、目录和 6 页正文，两次停留各 500 毫秒。前 11 次请求无额外等待，下一次需等 300 毫秒。另按上面的 9、2、4 页顺序模拟 429 和 10 秒冷却，重试后每页正文只出现一次。
+- 独立样本用官方 API 3 缓存类型和插件协调器模拟 12 本书刷新，其中 3 本查目录。冷启动调用 15 次，立即重开为 0 次。第 4 本开始加载时加入搜索，虚拟时钟经过 700 毫秒后开始搜索。搜索等待翻页时书架仍能刷完。这是固定调用顺序下的本地回放。
+- 另用 3 章纯文本样本测试缓存和补章。首章 9 页已缓存，后两章共 6 页，含一次 429 重试共请求 7 次，再次读取没有新增请求。将插件合并排版后的文本交给宿主 `b54c1ab` 的 EPUB 构建库，解包并按阅读顺序检查，15 个页面标记均按顺序出现一次。未在阅读器里执行整书缓存或导出，未覆盖宿主后台任务、数据库落盘、插图和阅读位置恢复。独立样本不计入上述自动化用例数。
 
 ### 2026 年 12 月 22 日原站搜索验证
 
