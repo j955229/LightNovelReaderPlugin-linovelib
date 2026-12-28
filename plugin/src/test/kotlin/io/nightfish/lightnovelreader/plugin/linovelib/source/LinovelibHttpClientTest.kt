@@ -178,4 +178,36 @@ class LinovelibHttpClientTest {
         }
     }
 
+    @Test
+    fun `loadHomepageRows with allowCached false bypasses cache and updates cached rows`() = runBlocking {
+        val version = AtomicInteger(1)
+        LinovelibHttpTestSite { exchange ->
+            val current = version.get()
+            exchange.respond(
+                200,
+                """
+                <section class="module">
+                    <h2 class="module-title">勇者新推</h2>
+                    <a class="book-layout" href="/novel/$current.html"><span class="book-title">Book V$current</span></a>
+                </section>
+                """.trimIndent()
+            )
+        }.use { site ->
+            val client = site.client()
+
+            val initial = client.loadHomepageRows(allowCached = true)
+            assertEquals(listOf("1"), initial.single().books.map { it.id })
+            assertSame(initial, client.loadHomepageRows(allowCached = true))
+            assertEquals(1, site.requests.size)
+
+            version.set(2)
+            val refreshed = client.loadHomepageRows(allowCached = false)
+            assertEquals(listOf("2"), refreshed.single().books.map { it.id })
+            assertEquals(2, site.requests.size)
+
+            assertSame(refreshed, client.loadHomepageRows(allowCached = true))
+            assertEquals(2, site.requests.size)
+        }
+    }
+
 }

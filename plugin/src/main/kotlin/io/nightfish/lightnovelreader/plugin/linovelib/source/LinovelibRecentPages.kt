@@ -38,8 +38,8 @@ internal class LinovelibRecentPages<T : Any>(
         if (entries.size > MAX_ENTRIES) entries.remove(entries.keys.first())
     }
 
-    suspend fun load(url: String, parse: suspend () -> T?): T? {
-        get(url)?.let { return it }
+    suspend fun load(url: String, allowCached: Boolean = true, parse: suspend () -> T?): T? {
+        if (allowCached) get(url)?.let { return it }
         val page = parse() ?: return null
         currentCoroutineContext().ensureActive()
         remember(url, page)

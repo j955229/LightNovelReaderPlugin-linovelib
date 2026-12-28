@@ -169,12 +169,13 @@ class LinovelibWebDataSource internal constructor(
         { searchProvider.searchRelated(it) },
         host,
         metadata,
-        loadHomepageRows = httpClient::loadHomepageRows,
+        loadHomepageRows = { httpClient.loadHomepageRows(allowCached = true) },
         reenabledPages = {
             val current = currentSource?.explorePageProvider as? ExplorePageProvider.DefaultExplorePageProvider
             current?.exploreExpandedPageDataSourceMap.orEmpty()
         },
-        diagnostics = diagnostics
+        diagnostics = diagnostics,
+        refreshHomepageRows = { httpClient.loadHomepageRows(allowCached = false) }
     )
     override val explorePageProvider: ExplorePageProvider get() = linovelibExplorePageProvider
     private val imageStore = LinovelibImageStore(

@@ -146,30 +146,61 @@ class LinovelibBookListCacheHostTest {
 
     @Test
     fun repeatedRankingLoadsCacheOnlyRecognizedRows() = runBlocking {
-        val requested = mutableListOf<String>()
+        val topUrl = LinovelibUrls.top(HOST)
+        val wenkuUrl = LinovelibUrls.wenku(HOST, "lastupdate", 1)
+        val topRequests = mutableListOf<String>()
         val provider = provider { url ->
-            requested += url
-            if (requested.size == 1) {
-                "<html><h1>Verification required</h1></html>"
-            } else {
-                """
-                    <div class="category-list">
-                        <h3 class="fl-header-l">Monthly ranking</h3>
-                        <div class="fl-content">${book(1)}</div>
-                    </div>
-                """.trimIndent()
+            when (url) {
+                topUrl -> {
+                    topRequests += url
+                    when (topRequests.size) {
+                        1 -> "<html><h1>Verification required</h1></html>"
+                        2 -> """
+                            <div class="category-list">
+                                <h3 class="fl-header-l">Monthly ranking</h3>
+                                <div class="fl-content">${book(1)}</div>
+                            </div>
+                        """.trimIndent()
+                        else -> """
+                            <div class="category-list">
+                                <h3 class="fl-header-l">Monthly ranking</h3>
+                                <div class="fl-content">${book(2)}</div>
+                            </div>
+                        """.trimIndent()
+                    }
+                }
+                wenkuUrl -> book(10)
+                else -> error("Unexpected URL: $url")
             }
         }
         val ranking = provider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
         val unrecognizedHint = ranking.getRowsFlow().toList().last().single()
         assertEquals("加载失败，请下拉刷新", unrecognizedHint.title)
         assertTrue(unrecognizedHint.bookList.isEmpty())
-        repeat(2) {
-            val row = ranking.getRowsFlow().toList().last().single()
-            assertEquals("Monthly ranking", row.title)
-            assertEquals("1", row.bookList.single().id)
-        }
-        assertEquals(List(2) { LinovelibUrls.top(HOST) }, requested)
+
+        val firstRecognized = ranking.getRowsFlow().toList().last().single()
+        assertEquals("Monthly ranking", firstRecognized.title)
+        assertEquals("1", firstRecognized.bookList.single().id)
+        assertEquals(2, topRequests.size)
+
+        // Switching away to another tab and returning to 排行 reuses the 5-minute cache.
+        assertEquals("10", provider.previewWenku().bookList.single().id)
+        val cachedOnReturn = ranking.getRowsFlow().toList().last().single()
+        assertEquals("Monthly ranking", cachedOnReturn.title)
+        assertEquals("1", cachedOnReturn.bookList.single().id)
+        assertEquals(2, topRequests.size)
+
+        // Re-collecting 排行 consecutively acts as pull-to-refresh: bypasses cache and updates it.
+        val refreshed = ranking.getRowsFlow().toList().last().single()
+        assertEquals("Monthly ranking", refreshed.title)
+        assertEquals("2", refreshed.bookList.single().id)
+        assertEquals(3, topRequests.size)
+
+        // Switching away and back now reuses the freshly updated cache.
+        assertEquals("10", provider.previewWenku().bookList.single().id)
+        val cachedAfterRefresh = ranking.getRowsFlow().toList().last().single()
+        assertEquals("2", cachedAfterRefresh.bookList.single().id)
+        assertEquals(3, topRequests.size)
     }
 
     private fun provider(

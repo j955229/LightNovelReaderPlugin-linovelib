@@ -173,8 +173,8 @@ internal class LinovelibHttpClient(
         }
     }
 
-    suspend fun loadHomepageRows(): List<ParsedExploreRow> =
-        homepage.load(allowCached = !offlineStateFlow.value) { fetchHomepageRows() }.getOrThrow()
+    suspend fun loadHomepageRows(allowCached: Boolean = true): List<ParsedExploreRow> =
+        homepage.load(allowCached = allowCached && !offlineStateFlow.value) { fetchHomepageRows() }.getOrThrow()
 
     private suspend fun fetchHomepageRows(availabilityCheck: Boolean = false): Result<List<ParsedExploreRow>> {
         val html = loadPlainHtml(host, availabilityCheck)

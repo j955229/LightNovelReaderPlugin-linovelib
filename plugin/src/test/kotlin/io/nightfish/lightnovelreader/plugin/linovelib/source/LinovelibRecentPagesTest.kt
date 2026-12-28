@@ -56,4 +56,19 @@ class LinovelibRecentPagesTest {
         now = 30_000L
         assertNull(cache.take("expires"))
     }
+
+    @Test
+    fun `load with allowCached false bypasses cache and updates it on success`() = runBlocking {
+        var now = 0L
+        val cache = LinovelibRecentPages<String>(LinovelibDataSourceConfiguration.exploreTabCacheMillis) { now }
+        assertEquals("v1", cache.load("top") { "v1" })
+
+        now = 10_000L
+        assertEquals("v1", cache.load("top", allowCached = true) { error("Cached entry must be reused") })
+        assertEquals("v2", cache.load("top", allowCached = false) { "v2" })
+        assertEquals("v2", cache.load("top", allowCached = true) { error("Updated entry must be reused") })
+
+        assertNull(cache.load("top", allowCached = false) { null })
+        assertEquals("v2", cache.load("top", allowCached = true) { error("Null refresh must not erase entry") })
+    }
 }

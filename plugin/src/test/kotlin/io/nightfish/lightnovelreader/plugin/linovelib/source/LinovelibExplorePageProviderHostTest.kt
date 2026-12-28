@@ -6,9 +6,11 @@ import io.nightfish.lightnovelreader.api.web.explore.filter.SingleChoiceFilter
 import io.nightfish.lightnovelreader.api.web.search.SearchResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flowOf
@@ -24,6 +26,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class LinovelibExplorePageProviderHostTest {
     @Test
@@ -405,6 +408,321 @@ class LinovelibExplorePageProviderHostTest {
                 regularBooks.map { it.bookInformation.id to it.bookInformation.isComplete }
             )
             assertEquals(listOf(topUrl, topfullPage1Url, topfullPage2Url, regularTopUrl), requested)
+        }
+    }
+
+    @Test
+    fun pullToRefreshBypassesFiveMinuteCacheOnAllExploreTabsAndUpdatesSharedCache() = runBlocking {
+        withTimeout(5_000) {
+            val topUrl = LinovelibUrls.top(LinovelibUrls.HOST)
+            val wenkuUrl = LinovelibUrls.wenku(LinovelibUrls.HOST, "lastupdate", 1)
+            val parser = LinovelibHtmlParser()
+            var homeFetches = 0
+            var topFetches = 0
+            var wenkuFetches = 0
+            val homeCache = LinovelibSharedPage<List<ParsedExploreRow>>(
+                cacheMillis = LinovelibDataSourceConfiguration.exploreTabCacheMillis,
+                accepts = { rows -> rows.any { it.title in LinovelibDataSourceConfiguration.recommendationTitles } }
+            )
+            suspend fun fetchHome(allowCached: Boolean): List<ParsedExploreRow> =
+                homeCache.load(allowCached = allowCached) {
+                    val v = ++homeFetches
+                    parser.parseExploreRows(
+                        """
+                        <section class="module">
+                          <h2 class="module-title">勇者新推</h2>
+                          <a class="book-layout" href="/novel/${100 + v}.html"><span class="book-title">Home V$v</span></a>
+                        </section>
+                        """.trimIndent()
+                    )
+                }
+
+            val provider = LinovelibExplorePageProvider(
+                htmlLoader = { url ->
+                    when (url) {
+                        topUrl -> {
+                            val v = ++topFetches
+                            """
+                            <div class="category-list">
+                              <h3 class="fl-header-l">月点击榜</h3>
+                              <div class="fl-content">
+                                <a class="book-layout" href="/novel/${200 + v}.html"><span class="book-title">Top V$v</span></a>
+                              </div>
+                            </div>
+                            """.trimIndent()
+                        }
+                        wenkuUrl -> {
+                            val v = ++wenkuFetches
+                            """<a class="book-layout" href="/novel/${300 + v}.html"><span class="book-title">Wenku V$v</span></a>"""
+                        }
+                        else -> error("Unexpected URL: $url")
+                    }
+                },
+                parser = parser,
+                searchRelated = { flowOf(SearchResult.End()) },
+                metadata = LinovelibMetadataStore(),
+                loadHomepageRows = { fetchHome(allowCached = true) },
+                refreshHomepageRows = { fetchHome(allowCached = false) },
+                minRefreshEmptyMillis = 0L
+            )
+            val homeTab = provider.exploreTapPageDataSourceMap.values.single { it.title == "推荐" }
+            val topTab = provider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
+            val wenkuTab = provider.exploreTapPageDataSourceMap.values.single { it.title == "文库" }
+
+            // 推荐: initial load -> same-tab refresh updates cache -> switch away & back reuses refreshed cache.
+            assertEquals("101", homeTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("102", homeTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals(2, homeFetches)
+
+            // 排行: initial load -> same-tab refresh updates cache.
+            assertEquals("201", topTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("202", topTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals(2, topFetches)
+
+            // Return to 推荐 hits refreshed cache (no 3rd fetch).
+            assertEquals("102", homeTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals(2, homeFetches)
+
+            // 文库: initial load -> same-tab refresh updates shared defaultWenku cache.
+            assertEquals("301", wenkuTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("302", wenkuTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals(2, wenkuFetches)
+
+            // Expanded 文库 immediately reuses freshly refreshed cache with 0 extra requests.
+            val expandedBooks = provider.exploreExpandedPageDataSourceMap
+                .getValue(LinovelibExplorePageProvider.WENKU_PAGE_ID)
+                .getResultFlow().toList()
+                .filterIsInstance<SearchResult.MultipleBook>()
+            assertEquals(listOf("302"), expandedBooks.map { it.bookInformation.id })
+            assertEquals(2, wenkuFetches)
+
+            // Switching to 排行 and back to 文库 reuses both refreshed caches with 0 extra requests.
+            assertEquals("202", topTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("302", wenkuTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals(2, topFetches)
+            assertEquals(2, wenkuFetches)
+        }
+    }
+
+    @Test
+    fun switchingExploreTabsReusesFiveMinuteCacheWithoutRefreshDelay() = runBlocking {
+        withTimeout(2_000) {
+            val topUrl = LinovelibUrls.top(LinovelibUrls.HOST)
+            val wenkuUrl = LinovelibUrls.wenku(LinovelibUrls.HOST, "lastupdate", 1)
+            val parser = LinovelibHtmlParser()
+            var homeFetches = 0
+            var topFetches = 0
+            var wenkuFetches = 0
+            val homeCache = LinovelibSharedPage<List<ParsedExploreRow>>(
+                cacheMillis = LinovelibDataSourceConfiguration.exploreTabCacheMillis,
+                accepts = { rows -> rows.any { it.title in LinovelibDataSourceConfiguration.recommendationTitles } }
+            )
+            val provider = LinovelibExplorePageProvider(
+                htmlLoader = { url ->
+                    when (url) {
+                        topUrl -> {
+                            topFetches++
+                            """
+                            <div class="category-list">
+                              <h3 class="fl-header-l">月点击榜</h3>
+                              <div class="fl-content">
+                                <a class="book-layout" href="/novel/201.html"><span class="book-title">Top</span></a>
+                              </div>
+                            </div>
+                            """.trimIndent()
+                        }
+                        wenkuUrl -> {
+                            wenkuFetches++
+                            """<a class="book-layout" href="/novel/301.html"><span class="book-title">Wenku</span></a>"""
+                        }
+                        else -> error("Unexpected URL: $url")
+                    }
+                },
+                parser = parser,
+                searchRelated = { flowOf(SearchResult.End()) },
+                metadata = LinovelibMetadataStore(),
+                loadHomepageRows = {
+                    homeCache.load(allowCached = true) {
+                        homeFetches++
+                        parser.parseExploreRows(
+                            """
+                            <section class="module">
+                              <h2 class="module-title">勇者新推</h2>
+                              <a class="book-layout" href="/novel/101.html"><span class="book-title">Home</span></a>
+                            </section>
+                            """.trimIndent()
+                        )
+                    }
+                },
+                refreshHomepageRows = { error("Tab switching must not call refreshHomepageRows") },
+                // Deliberately larger than the 2s test timeout: any accidental wait fails immediately.
+                minRefreshEmptyMillis = 5_000L
+            )
+            val homeTab = provider.exploreTapPageDataSourceMap.values.single { it.title == "推荐" }
+            val topTab = provider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
+            val wenkuTab = provider.exploreTapPageDataSourceMap.values.single { it.title == "文库" }
+
+            assertEquals("101", homeTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("201", topTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("301", wenkuTab.getRowsFlow().last().single().bookList.single().id)
+
+            // Returning across tabs reuses every 5-minute cache with 0 extra requests and 0 refresh delay.
+            assertEquals("101", homeTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("201", topTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals("301", wenkuTab.getRowsFlow().last().single().bookList.single().id)
+            assertEquals(1, homeFetches)
+            assertEquals(1, topFetches)
+            assertEquals(1, wenkuFetches)
+        }
+    }
+
+    @Test
+    fun sameTabRefreshHonorsMinimumEmptyWindowAndSupportsSlowLoadAndCancellation() = runBlocking {
+        withTimeout(5_000) {
+            val topUrl = LinovelibUrls.top(LinovelibUrls.HOST)
+            val wenkuUrl = LinovelibUrls.wenku(LinovelibUrls.HOST, "lastupdate", 1)
+            val parser = LinovelibHtmlParser()
+            val rankingHtml: (Int) -> String = { id ->
+                """
+                <div class="category-list">
+                  <h3 class="fl-header-l">月点击榜</h3>
+                  <div class="fl-content">
+                    <a class="book-layout" href="/novel/$id.html"><span class="book-title">Book $id</span></a>
+                  </div>
+                </div>
+                """.trimIndent()
+            }
+
+            // 1. Fast success & fast failure both hold emptyList() for at least minRefreshEmptyMillis.
+            var fastCalls = 0
+            val monotonicClock = { System.nanoTime() / 1_000_000 }
+            val fastProvider = LinovelibExplorePageProvider(
+                htmlLoader = {
+                    when (++fastCalls) {
+                        1 -> rankingHtml(1)
+                        2 -> rankingHtml(2)
+                        else -> throw IOException("Fast failure")
+                    }
+                },
+                parser = parser,
+                searchRelated = { flowOf(SearchResult.End()) },
+                metadata = LinovelibMetadataStore(),
+                loadHomepageRows = { error("Unexpected homepage load") },
+                nowMillis = monotonicClock,
+                minRefreshEmptyMillis = LinovelibExplorePageProvider.MIN_REFRESH_EMPTY_MILLIS
+            )
+            val fastRanking = fastProvider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
+            assertEquals("1", fastRanking.getRowsFlow().last().single().bookList.single().id)
+
+            suspend fun collectAndMeasureGap(): Pair<Long, List<ExploreBooksRow>> {
+                var emptyAt = -1L
+                var populatedAt = -1L
+                var finalRows: List<ExploreBooksRow> = emptyList()
+                fastRanking.getRowsFlow().collect { rows ->
+                    if (rows.isEmpty()) {
+                        emptyAt = monotonicClock()
+                    } else {
+                        populatedAt = monotonicClock()
+                        finalRows = rows
+                    }
+                }
+                assertTrue("Expected emptyList() emission before rows", emptyAt >= 0L && populatedAt >= emptyAt)
+                return (populatedAt - emptyAt) to finalRows
+            }
+
+            val (successGapMs, refreshedRows) = collectAndMeasureGap()
+            assertEquals("2", refreshedRows.single().bookList.single().id)
+            assertTrue(
+                "Fast refresh gap ${successGapMs}ms should be >= ${LinovelibExplorePageProvider.MIN_REFRESH_EMPTY_MILLIS}ms",
+                successGapMs >= LinovelibExplorePageProvider.MIN_REFRESH_EMPTY_MILLIS
+            )
+
+            val (failureGapMs, hintRows) = collectAndMeasureGap()
+            assertRetryHint("排行", hintRows.single())
+            assertTrue(
+                "Fast failure refresh gap ${failureGapMs}ms should be >= ${LinovelibExplorePageProvider.MIN_REFRESH_EMPTY_MILLIS}ms",
+                failureGapMs >= LinovelibExplorePageProvider.MIN_REFRESH_EMPTY_MILLIS
+            )
+
+            // 2. Slow network refresh (>= minRefreshEmptyMillis) adds zero extra delay.
+            var virtualNow = 1_000L
+            var slowCalls = 0
+            val slowProvider = LinovelibExplorePageProvider(
+                htmlLoader = {
+                    if (++slowCalls == 2) virtualNow += 5_000L
+                    rankingHtml(slowCalls)
+                },
+                parser = parser,
+                searchRelated = { flowOf(SearchResult.End()) },
+                metadata = LinovelibMetadataStore(),
+                loadHomepageRows = { error("Unexpected homepage load") },
+                nowMillis = { virtualNow },
+                minRefreshEmptyMillis = 5_000L
+            )
+            val slowRanking = slowProvider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
+            assertEquals("1", slowRanking.getRowsFlow().last().single().bookList.single().id)
+            withTimeout(1_000) {
+                assertEquals("2", slowRanking.getRowsFlow().last().single().bookList.single().id)
+            }
+
+            // 3. Cancellation during refresh delay propagates CancellationException promptly, and
+            //    cancelling a tab switch does not mark the cancelled tab as displayed.
+            val refreshLoaderFinished = CompletableDeferred<Unit>()
+            val wenkuStarted = CompletableDeferred<Unit>()
+            var topCancelCalls = 0
+            var wenkuCancelCalls = 0
+            val cancelProvider = LinovelibExplorePageProvider(
+                htmlLoader = { url ->
+                    when (url) {
+                        topUrl -> {
+                            val call = ++topCancelCalls
+                            if (call == 2) refreshLoaderFinished.complete(Unit)
+                            rankingHtml(call)
+                        }
+                        wenkuUrl -> {
+                            if (++wenkuCancelCalls == 1) {
+                                wenkuStarted.complete(Unit)
+                                awaitCancellation()
+                            }
+                            """<a class="book-layout" href="/novel/900.html"><span class="book-title">Wenku</span></a>"""
+                        }
+                        else -> error("Unexpected URL: $url")
+                    }
+                },
+                parser = parser,
+                searchRelated = { flowOf(SearchResult.End()) },
+                metadata = LinovelibMetadataStore(),
+                loadHomepageRows = { error("Unexpected homepage load") },
+                minRefreshEmptyMillis = 5_000L
+            )
+            val cancelRanking = cancelProvider.exploreTapPageDataSourceMap.values.single { it.title == "排行" }
+            val cancelWenku = cancelProvider.exploreTapPageDataSourceMap.values.single { it.title == "文库" }
+            assertEquals("1", cancelRanking.getRowsFlow().last().single().bookList.single().id)
+
+            val emissions = mutableListOf<List<ExploreBooksRow>>()
+            var caughtCancellation: Throwable? = null
+            val refreshJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    cancelRanking.getRowsFlow().collect { emissions += it }
+                } catch (e: CancellationException) {
+                    caughtCancellation = e
+                    throw e
+                }
+            }
+            withTimeout(1_000) { refreshLoaderFinished.await() }
+            withTimeout(1_000) { refreshJob.cancelAndJoin() }
+            assertTrue(caughtCancellation is CancellationException)
+            assertEquals(listOf(emptyList<ExploreBooksRow>()), emissions)
+
+            // Cancelling a switch to 文库 must NOT mark 文库 as displayed; retrying 文库 completes immediately.
+            val wenkuSwitchJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                cancelWenku.getRowsFlow().collect()
+            }
+            withTimeout(1_000) { wenkuStarted.await() }
+            withTimeout(1_000) { wenkuSwitchJob.cancelAndJoin() }
+            withTimeout(1_000) {
+                assertEquals("900", cancelWenku.getRowsFlow().last().single().bookList.single().id)
+            }
         }
     }
 
