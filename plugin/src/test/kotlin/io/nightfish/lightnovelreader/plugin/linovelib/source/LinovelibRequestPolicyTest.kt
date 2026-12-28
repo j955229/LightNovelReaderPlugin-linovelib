@@ -205,4 +205,12 @@ class LinovelibRequestPolicyTest {
         }
         assertFalse(LinovelibRequestPolicy.canRetryHttp(404, hasRetryAfter = false))
     }
+
+    @Test
+    fun successfulHttpStatusAcceptsOnlyTwoAndThreeHundreds() {
+        assertTrue(LinovelibRequestPolicy.isSuccessfulHttpStatus(200))
+        assertTrue(LinovelibRequestPolicy.isSuccessfulHttpStatus(302))
+        assertFalse(LinovelibRequestPolicy.isSuccessfulHttpStatus(403))
+        assertFalse(LinovelibRequestPolicy.isSuccessfulHttpStatus(500))
+    }
 }

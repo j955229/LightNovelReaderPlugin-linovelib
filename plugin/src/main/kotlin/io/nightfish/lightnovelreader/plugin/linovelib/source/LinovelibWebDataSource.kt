@@ -93,9 +93,6 @@ class LinovelibWebDataSource internal constructor(
         host = host,
         paragraphOrderRules = paragraphOrderRules,
         isReaderVerificationCancelled = httpClient::isReaderVerificationCancelled,
-        loadChapterPage = { url, attempts, owner, chapter ->
-            httpClient.loadChapterPage(url, attempts, owner, chapter)
-        },
         interruptedNowMillis = chapterResumeNowMillis
     )
 

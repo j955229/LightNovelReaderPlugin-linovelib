@@ -25,8 +25,6 @@ internal class LinovelibDiagnostics(
 
     fun hasLoadFailure(html: String): Boolean = LOAD_FAILURE_MARKERS.any(html::contains)
 
-    fun isSuccessfulHttpStatus(status: Int): Boolean = status in 200..399
-
     private fun format(event: String, fields: Map<String, Any?>): String = buildString {
         append(event)
         fields.forEach { (key, value) ->

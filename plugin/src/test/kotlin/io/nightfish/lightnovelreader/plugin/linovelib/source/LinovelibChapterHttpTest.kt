@@ -559,7 +559,7 @@ class LinovelibChapterHttpTest {
         return LinovelibChapterLoader(
             parser = LinovelibHtmlParser(LinovelibUrls.HOST),
             diagnostics = LinovelibDiagnostics { _, _, _, _ -> },
-            loadPage = { url, attempts ->
+            loadPage = { url, attempts, _, _ ->
                 val path = URI(url).toURL().file
                 client.loadChapterPage(host + path, attempts).withFinalUrl(URI(finalUrl(path)).toURL())
             }

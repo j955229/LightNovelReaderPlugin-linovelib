@@ -1,6 +1,7 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -88,7 +89,7 @@ class LinovelibChapterResumeTest {
             val paused = CompletableDeferred<Unit>()
             val loader = LinovelibChapterLoader(
                 LinovelibHtmlParser(site.host), diagnostics,
-                loadPage = { url, attempts ->
+                loadPage = { url, attempts, _, _ ->
                     if (url.endsWith("101_2.html") && paused.complete(Unit)) awaitCancellation()
                     client.loadChapterPage(url, attempts)
                 }, host = site.host
@@ -146,7 +147,7 @@ class LinovelibChapterResumeTest {
         }.use { site ->
             val client = site.client()
             val timeouts = mutableSetOf("100", "200")
-            val loader = site.loader { url, previous ->
+            val loader = site.loader { url, previous, _, _ ->
                 if (url.endsWith("101_2.html") && timeouts.remove(url.substringAfter("/novel/").substringBefore('/'))) {
                     throw SocketTimeoutException()
                 }
@@ -289,7 +290,7 @@ class LinovelibChapterResumeTest {
                 }
             }.use { site ->
                 val client = site.client()
-                val loader = site.loader { url, attempts ->
+                val loader = site.loader { url, attempts, _, _ ->
                     if (attempts > 0 && visits.get() == 1) throw SocketTimeoutException()
                     client.loadChapterPage(url, attempts)
                 }
@@ -333,7 +334,7 @@ class LinovelibChapterResumeTest {
                     val loader = LinovelibChapterLoader(
                         LinovelibHtmlParser(site.host),
                         diagnostics,
-                        loadPage = { url, attempts ->
+                        loadPage = { url, attempts, _, _ ->
                             if (url.endsWith("101_2.html")) allowPage2.await()
                             client.loadChapterPage(url, attempts)
                         },
@@ -576,7 +577,7 @@ class LinovelibChapterResumeTest {
     private suspend fun LinovelibHttpTestSite.interruptAtSecondPage(): LinovelibChapterLoader {
         val client = client()
         var interrupt = true
-        val loader = loader { url, previous ->
+        val loader = loader { url, previous, _, _ ->
             if (url.endsWith("101_2.html") && interrupt) {
                 interrupt = false
                 throw SocketTimeoutException()
@@ -588,7 +589,7 @@ class LinovelibChapterResumeTest {
     }
 
     private fun LinovelibHttpTestSite.loader(
-        loadPage: suspend (String, Int) -> LinovelibHttpResponse = client()::loadChapterPage
+        loadPage: suspend (String, Int, Job?, ReaderChapterKey?) -> LinovelibHttpResponse = client()::loadChapterPage
     ) = LinovelibChapterLoader(LinovelibHtmlParser(host), LinovelibDiagnostics { _, _, _, _ -> }, loadPage, host)
 
     private fun LinovelibHttpTestSite.names() = requests.map { it.path.substringAfterLast('/') }

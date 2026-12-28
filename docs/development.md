@@ -36,7 +36,7 @@
 | JVM 测试 XML | `plugin/build/test-results/testDebugUnitTest/` |
 | Release lint 报告 | `plugin/build/reports/lint-results-release.html` |
 
-`assembleDebug` 和 `assembleRelease` 自动执行对应的 `verifyDebugHostClassAbi` / `verifyReleaseHostClassAbi`（类阶段）和 `verifyDebugHostAbi` / `verifyReleaseHostAbi`（DEX 阶段）。这些任务检查插件类和打包 DEX 中的已知不兼容引用（包括 Route、协程同步 API 与部分 Base64 API），并确保宿主注解扫描前缀（`io.nightfish.lightnovelreader.plugin.linovelib`）下的类不直接继承或引用 API 30+ 平台类（如 `Toast.Callback`，相关兼容助手隔离在 `io.nightfish.lightnovelreader.compat.linovelib` 并确认打入 DEX）；它们不读取实际宿主 APK，也不证明全部运行时接口兼容。
+`assembleDebug` 和 `assembleRelease` 自动执行对应的 `verifyDebugHostClassAbi` / `verifyReleaseHostClassAbi`（类阶段）和 `verifyDebugHostAbi` / `verifyReleaseHostAbi`（DEX 阶段）。这些任务检查插件类和打包 DEX 中的已知不兼容引用（包括 `Route`、`kotlinx.coroutines.sync` 与部分 Base64 API），并专项校验宿主注解扫描前缀（`io.nightfish.lightnovelreader.plugin.linovelib`）下的类不直接引用 `Toast.Callback`、对应的兼容助手类保留在 `io.nightfish.lightnovelreader.compat.linovelib` 且已打入打包 DEX；它们不检查所有其他 API 30+ 平台类，也不读取实际宿主 APK 或证明全部运行时接口兼容。
 
 APK 校验通过 AGP 的当前变体产物元数据取得全部输出，不按文件修改时间挑选 APK。缺少元数据、输出为空或任一所列产物无法通过校验时，构建失败；输出目录中的其他旧文件不参与选择。
 
@@ -152,6 +152,14 @@ JVM 和宿主测试位于 [plugin/src/test](../plugin/src/test)，控件测试�
 - **章节。** 本地 HTTP 服务每页延迟 150 毫秒，第一章一页、第二章两页，模拟宿主章间等待 1.5 秒。固定间隔和零间隔各测两轮。等待结束后 3 至 8 毫秒内服务收到下一章请求。章内两页的请求到达间隔分别为 1,207 至 1,208 毫秒和 165 至 167 毫秒。两层等待不能简单相加。
 
 ## 最近验收基线
+
+### 2026 年 12 月 28 日体验修复、结构拆分与实机复验
+
+使用 Pixel 9 模拟器、Android 17（API 37）与官方阅读器 `1.2.4 / 10204004`（插件 API 3），覆盖本轮文库三组主题筛选、`/topfull/` 完结状态推断、详情失败直出、三阶段可取消 HTTP 传输与冷却上限、阅读/搜索验证统一及取消归属、热重启用全入口委托、探索页下拉刷新空窗防卡死，以及 HTTP 传输层与段落排序解析器的结构拆分与内部边界整理。未发布正式签名包。
+
+- **自动化检查**：`./gradlew :plugin:testDebugUnitTest :plugin:assembleDebug :plugin:assembleRelease :plugin:lintRelease` 通过（482 项 JVM 单测 0 失败、0 编译告警，4 项类/DEX 阶段 Host ABI 守卫通过，Release lint 0 错误）；`python3 scripts/run-host-tests.py --serial emulator-5554 --no-build` 通过 151 项实际宿主测试；`./gradlew :plugin:connectedUiAndroidTest` 在同台模拟器通过 5 项控件测试。
+- **实机原站复验**：在官方阅读器 `1.2.4 / 10204004` 中导入并启用 Debug 包后，核对 `/topfull/` 完本榜与展开列表默认显示已完结状态；推荐 / 排行 / 文库三栏下拉刷新均正常回弹不卡死，且栏位切换继续命中缓存；文库“主题1 / 主题2 / 主题3”弹窗均完整展示 21 项并正确三向互斥；关键词搜索自动验证通过；正文与插图章节正常阅读；同进程停用并热重启用插件后各入口正常恢复。
+- **未覆盖边界**：未在 Android 7–10（API 24–29）实体机或模拟器上执行安装与 Toast 回调实测（低版本类扫描隔离仅由编译期类/DEX ABI 守卫覆盖），也未在原站实机触发并提交真实阅读验证码表单（阅读验证与取消归属逻辑由本地 HTTP 桩与宿主测试覆盖）。
 
 ### 2026 年 12 月 27 日网页请求限速
 

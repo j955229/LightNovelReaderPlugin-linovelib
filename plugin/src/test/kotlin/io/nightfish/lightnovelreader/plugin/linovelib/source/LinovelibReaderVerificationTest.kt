@@ -1193,10 +1193,7 @@ class LinovelibReaderVerificationTest {
                 diagnostics = diagnostics,
                 loadPage = client::loadChapterPage,
                 host = site.host,
-                isReaderVerificationCancelled = client::isReaderVerificationCancelled,
-                loadChapterPage = { url, attempts, owner, chapter ->
-                    client.loadChapterPage(url, attempts, owner, chapter)
-                }
+                isReaderVerificationCancelled = client::isReaderVerificationCancelled
             )
             val owner = Job()
             try {
@@ -1480,10 +1477,7 @@ class LinovelibReaderVerificationTest {
                 diagnostics = diagnostics,
                 loadPage = client::loadChapterPage,
                 host = site.host,
-                isReaderVerificationCancelled = client::isReaderVerificationCancelled,
-                loadChapterPage = { url, attempts, owner, chapter ->
-                    client.loadChapterPage(url, attempts, owner, chapter)
-                }
+                isReaderVerificationCancelled = client::isReaderVerificationCancelled
             )
             val backgroundOwner = Job()
             val foregroundOwner = Job()

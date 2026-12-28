@@ -14,14 +14,13 @@ private const val MAX_CHAPTER_PAGES = 100
 internal class LinovelibChapterLoader(
     private val parser: LinovelibHtmlParser,
     private val diagnostics: LinovelibDiagnostics,
-    private val loadPage: suspend (String, Int) -> LinovelibHttpResponse,
+    private val loadPage: suspend (String, Int, Job?, ReaderChapterKey?) -> LinovelibHttpResponse,
     private val host: String = LinovelibUrls.HOST,
     private val paragraphOrderRules: LinovelibParagraphOrderRuleStore = LinovelibParagraphOrderRuleStore(
         host = host,
         diagnostics = diagnostics
     ),
     private val isReaderVerificationCancelled: (Job?, ReaderChapterKey) -> Boolean = { _, _ -> false },
-    private val loadChapterPage: (suspend (String, Int, Job?, ReaderChapterKey?) -> LinovelibHttpResponse)? = null,
     interruptedNowMillis: () -> Long = { System.nanoTime() / 1_000_000 }
 ) {
     private enum class Recovery { AVAILABLE, RETRYING, USED }
@@ -212,12 +211,7 @@ internal class LinovelibChapterLoader(
             }
             val response = try {
                 currentCoroutineContext().ensureActive()
-                val loadWithOwner = loadChapterPage
-                if (loadWithOwner != null) {
-                    loadWithOwner(nextUrl.toString(), previousAttempts, requestOwner, chapterKey)
-                } else {
-                    loadPage(nextUrl.toString(), previousAttempts)
-                }
+                loadPage(nextUrl.toString(), previousAttempts, requestOwner, chapterKey)
             } catch (error: Exception) {
                 handleInterruptedFetch(error, isScriptFetch = false)
             }

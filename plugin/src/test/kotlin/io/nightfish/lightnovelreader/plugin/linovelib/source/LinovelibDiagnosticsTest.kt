@@ -52,16 +52,6 @@ class LinovelibDiagnosticsTest {
         assertEquals(failure, entry.throwable)
     }
 
-    @Test
-    fun successfulHttpStatusAcceptsOnlyTwoAndThreeHundreds() {
-        val diagnostics = LinovelibDiagnostics { _, _, _, _ -> }
-
-        assertTrue(diagnostics.isSuccessfulHttpStatus(200))
-        assertTrue(diagnostics.isSuccessfulHttpStatus(302))
-        assertFalse(diagnostics.isSuccessfulHttpStatus(403))
-        assertFalse(diagnostics.isSuccessfulHttpStatus(500))
-    }
-
     private data class DiagnosticEntry(
         val tag: String,
         val message: String,

@@ -41,6 +41,8 @@ internal object LinovelibRequestPolicy {
     )
     private val gmt = TimeZone.getTimeZone("GMT")
 
+    fun isSuccessfulHttpStatus(statusCode: Int): Boolean = statusCode in 200..399
+
     // 429 即使没有等待指令也可以保留章节进度，留给下次打开时续取。
     fun isTemporaryHttpFailure(statusCode: Int): Boolean =
         statusCode == 408 || statusCode == 425 || statusCode == 429 || statusCode in 500..599
