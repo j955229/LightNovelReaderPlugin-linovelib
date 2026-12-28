@@ -51,7 +51,10 @@ class LinovelibWebDataSource internal constructor(
     private val diagnostics: LinovelibDiagnostics = LinovelibDiagnostics(),
     htmlLoader: (suspend (String) -> String)? = null,
     searchHtmlLoader: (suspend (String) -> LinovelibHtmlResponse)? = null,
-    private val host: String = LinovelibUrls.HOST
+    private val host: String = LinovelibUrls.HOST,
+    readerPrompt: LinovelibSearchPrompt? = null,
+    autoRecognizeReaderCaptcha: Boolean = LinovelibDataSourceConfiguration.autoRecognizeCaptcha,
+    chapterResumeNowMillis: () -> Long = { System.nanoTime() / 1_000_000 }
 ) : WebBookDataSource {
     // Keep the host's public injection constructor unchanged.
     constructor(context: Context) : this(context, LinovelibMetadataStore())
@@ -59,11 +62,17 @@ class LinovelibWebDataSource internal constructor(
     private val parser = LinovelibHtmlParser(host = host)
     private val scope = CoroutineScope(Dispatchers.IO)
     internal val searchDialog = LinovelibSearchDialog(context)
+    // 搜索与阅读共用同一个本地识别入口；两个验证会话各自持有识别尝试与熔断状态。
+    private val captchaRecognizer: ((ByteArray) -> String?)? =
+        if (LinovelibDataSourceConfiguration.autoRecognizeCaptcha) ::recognizeLinovelibCaptcha else null
     private val httpClient = LinovelibHttpClient(
         host = host,
         diagnostics = diagnostics,
         searchPrompt = searchDialog,
-        searchNowMillis = SystemClock::elapsedRealtime
+        searchNowMillis = SystemClock::elapsedRealtime,
+        searchCaptchaRecognizer = captchaRecognizer,
+        readerPrompt = readerPrompt ?: searchDialog.readerPrompt,
+        readerCaptchaRecognizer = if (autoRecognizeReaderCaptcha) captchaRecognizer else null
     )
     private val paragraphOrderRules = LinovelibParagraphOrderRuleStore(
         host = host,
@@ -82,8 +91,20 @@ class LinovelibWebDataSource internal constructor(
         diagnostics = diagnostics,
         loadPage = httpClient::loadChapterPage,
         host = host,
-        paragraphOrderRules = paragraphOrderRules
+        paragraphOrderRules = paragraphOrderRules,
+        isReaderVerificationCancelled = httpClient::isReaderVerificationCancelled,
+        loadChapterPage = { url, attempts, owner, chapter ->
+            httpClient.loadChapterPage(url, attempts, owner, chapter)
+        },
+        interruptedNowMillis = chapterResumeNowMillis
     )
+
+    init {
+        searchDialog.onUnloadListener = {
+            httpClient.clearCancelledReaderOwners()
+            unsupportedOrderNotifier.clearOwners()
+        }
+    }
 
     private fun showNotification(message: String, onHidden: (() -> Unit)? = null) {
         val hiddenFired = AtomicBoolean(false)
@@ -111,6 +132,10 @@ class LinovelibWebDataSource internal constructor(
             notifyHidden()
         }
     }
+
+    internal fun cancelledReaderOwnerCount(): Int = httpClient.cancelledReaderOwnerCount()
+
+    internal fun hasCancelledReaderOwner(owner: Job): Boolean = httpClient.hasCancelledReaderOwner(owner)
     private val loadHtml = htmlLoader ?: httpClient::loadHtml
     private val details = LinovelibBookDetails(
         loadHtml, parser, host = host, metadata = metadata
@@ -215,7 +240,8 @@ class LinovelibWebDataSource internal constructor(
                     chapters.load(
                         chapterId = chapterId,
                         bookId = bookId,
-                        onPageBlocks = batch::prefetch
+                        onPageBlocks = batch::prefetch,
+                        requestOwner = requestOwner
                     ) { it.toChapterContent { blocks -> batch.localize(blocks, failOnTemporaryFailure = true) } }
                 }
             }.getOrElse { error ->
@@ -224,11 +250,13 @@ class LinovelibWebDataSource internal constructor(
                     val chapterKey = ReaderChapterKey(bookId, LinovelibChapterIds.forWebsite(chapterId))
                     unsupportedOrderNotifier.notify(error, requestOwner, chapterKey)
                 }
-                diagnostics.error(
-                    "CHAPTER_ERROR",
-                    error,
-                    mapOf("bookId" to bookId, "chapterId" to chapterId)
-                )
+                if (error !is ReaderVerificationCancelled || !error.suppressed) {
+                    diagnostics.error(
+                        "CHAPTER_ERROR",
+                        error,
+                        mapOf("bookId" to bookId, "chapterId" to chapterId)
+                    )
+                }
                 ChapterContent.empty(LinovelibChapterIds.forApp(chapterId))
             }
         }

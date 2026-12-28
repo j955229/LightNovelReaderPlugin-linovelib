@@ -8,14 +8,48 @@ import java.net.URI
 internal fun URI.hasSameSearchOrigin(other: URI): Boolean =
     scheme == other.scheme && rawAuthority == other.rawAuthority
 
-internal val SEARCH_CODE = Regex("[A-Za-z0-9]{4}")
+internal class VerificationCookie(val value: String, val expiresAt: Long)
+
+private val EXPLICIT_COOKIE_EXPIRY = Regex("""(?i);\s*(?:max-age|expires)\s*=""")
+
+internal fun parseVerificationCookie(header: String, nowMillis: Long): VerificationCookie? {
+    val cookie = HttpCookie.parse(header).firstOrNull() ?: return null
+    if (cookie.value.isNullOrBlank()) return null
+    val age = cookie.maxAge
+    val expiresAt = when {
+        // Android 上过期的 Expires 也可能是负数，只有未指定期限才是会话 Cookie。
+        age == -1L && !EXPLICIT_COOKIE_EXPIRY.containsMatchIn(header) -> Long.MAX_VALUE
+        age <= 0 -> return null
+        age > (Long.MAX_VALUE - nowMillis) / 1_000 -> Long.MAX_VALUE
+        else -> nowMillis + age * 1_000
+    }
+    return VerificationCookie(cookie.value, expiresAt)
+}
+
+internal fun refreshedCaptchaImageUri(
+    original: URI,
+    timestampMillis: Long = System.currentTimeMillis()
+): URI {
+    val base = original.toString().substringBefore("&refresh=")
+    val separator = if ('?' in base) '&' else '?'
+    return URI("$base${separator}refresh=$timestampMillis")
+}
+
+internal enum class SearchPromptReason {
+    INITIAL,
+    RETRY,
+    AUTO_REJECTED
+}
 
 internal fun interface LinovelibSearchPrompt {
-    suspend fun ask(image: ByteArray, retry: Boolean): SearchAnswer
+    suspend fun ask(image: ByteArray, reason: SearchPromptReason): SearchAnswer
 }
 
 internal sealed interface SearchAnswer {
-    class Submit(val code: String) : SearchAnswer
+    class Submit(rawCode: String) : SearchAnswer {
+        val code = rawCode.filterNot { it.isWhitespace() }
+    }
+
     object Refresh : SearchAnswer
     object Cancel : SearchAnswer
 }
@@ -33,7 +67,8 @@ internal class VerificationRequest(
     val referrer: String,
     val cookies: () -> Map<String, String>,
     val form: Map<String, String>? = null,
-    val image: Boolean = false
+    val image: Boolean = false,
+    val removedCookies: () -> Set<String> = { emptySet() }
 )
 
 /** 只有搜索共用验证状态。等待用户输入时不占用正文、目录等请求的网络队列。 */
@@ -41,28 +76,43 @@ internal class LinovelibSearchSession(
     private val host: String,
     private val prompt: LinovelibSearchPrompt?,
     private val nowMillis: () -> Long,
+    captchaRecognizer: ((ByteArray) -> String?)? = null,
+    private val diagnostics: LinovelibDiagnostics = LinovelibDiagnostics { _, _, _, _ -> },
     private val request: suspend (VerificationRequest) -> LinovelibHttpResponse
 ) {
     private val origin = URI(host)
     private val parser = LinovelibHtmlParser(host)
     private val searches = LinovelibRequestCoordinator(refillIntervalMillis = 0)
-    private class Verification(val value: String, val expiresAt: Long)
-    private var verified: Verification? = null
+    private class ChallengeForm(val fields: Map<String, String>, val imageUrl: URI)
+    private class ChallengeSubmission(val fields: Map<String, String>, val automatic: Boolean)
+    private var verified: VerificationCookie? = null
+    private val auto = LinovelibCaptchaAuto(captchaRecognizer, AUTO_EVENT, diagnostics)
 
     suspend fun load(url: String): LinovelibHtmlResponse = searches.execute {
         val session = PageCookies()
         var response = fetch(trusted(URI(url)), session)
         var submitted = false
+        var lastSubmissionAuto = false
         while (true) {
             val form = verificationForm(response) ?: break
             // 原站在展示题目时也会下发同名 Cookie，不能以它的存在判断验证通过。
             verified = null
             val page = URI(response.finalUrl)
-            val fields = answer(page, form, session, retry = submitted)
-            response = fetch(page, session, fields)
+            val challenge = parseChallenge(page, form)
+            if (lastSubmissionAuto) auto.onAutoSubmissionRejected()
+            val promptReason = when {
+                !submitted -> SearchPromptReason.INITIAL
+                lastSubmissionAuto -> SearchPromptReason.AUTO_REJECTED
+                else -> SearchPromptReason.RETRY
+            }
+            val submission = answer(page, challenge, session, promptReason)
+            response = fetch(page, session, submission.fields)
             submitted = true
+            lastSubmissionAuto = submission.automatic
         }
-        if (submitted && isSearchResult(response)) verified = session.verification
+        if (submitted && isSearchResult(response)) {
+            verified = session.verification
+        }
         response
     }
 
@@ -76,10 +126,7 @@ internal class LinovelibSearchSession(
             .selectFirst("form:has(input[name=search_challenge])")
     }
 
-    private suspend fun answer(
-        page: URI, form: Element, session: PageCookies, retry: Boolean
-    ): Map<String, String> {
-        val prompt = checkNotNull(prompt) { "Search verification unavailable" }
+    private fun parseChallenge(page: URI, form: Element): ChallengeForm {
         require(form.attr("method").equals("post", ignoreCase = true))
         require(form.attr("action").isBlank() || page.resolve(form.attr("action")) == page)
         require(form.selectFirst("input[name=search_code]") != null)
@@ -89,21 +136,49 @@ internal class LinovelibSearchSession(
         val source = requireNotNull(form.selectFirst("img#search-captcha[src]")).attr("src")
         val original = trusted(page.resolve(source))
         require(original.path == "/checkcode.php")
+        return ChallengeForm(fields, original)
+    }
+
+    private suspend fun answer(
+        page: URI,
+        challenge: ChallengeForm,
+        session: PageCookies,
+        promptReason: SearchPromptReason
+    ): ChallengeSubmission {
+        val original = challenge.imageUrl
         var imageUrl = original
+        val isInitial = promptReason == SearchPromptReason.INITIAL
+        // 每次 load 只在首次挑战的首图尝试一次自动识别；本地失败或被拒后，
+        // 同一轮的手动换图与重试都保持纯手动，直到下一次首次挑战。
+        var tryAuto = isInitial && auto.isConfigured
         while (true) {
+            if (prompt == null && (!tryAuto || auto.recordDisabledIfNeeded())) {
+                error("Search verification unavailable")
+            }
             val image = session.send(imageUrl, page.toString(), image = true).raw
             require(image.statusCode == 200 && image.contentType?.startsWith("image/", ignoreCase = true) == true)
-            when (val answer = prompt.ask(image.bodyAsBytes(), retry)) {
+            val imageBytes = image.bodyAsBytes()
+            if (tryAuto) {
+                tryAuto = false
+                val recognized = auto.attempt(imageBytes)
+                if (recognized != null) {
+                    return ChallengeSubmission(
+                        fields = challenge.fields + ("search_code" to recognized),
+                        automatic = true
+                    )
+                }
+            }
+
+            val manualPrompt = checkNotNull(prompt) { "Search verification unavailable" }
+            when (val answer = manualPrompt.ask(imageBytes, promptReason)) {
                 SearchAnswer.Cancel -> throw SearchVerificationCancelled()
                 SearchAnswer.Refresh -> {
-                    val base = original.toString().substringBefore("&refresh=")
-                    val separator = if ('?' in base) '&' else '?'
-                    imageUrl = URI("$base${separator}refresh=${System.currentTimeMillis()}")
+                    imageUrl = refreshedCaptchaImageUri(original)
                 }
-                is SearchAnswer.Submit -> {
-                    require(SEARCH_CODE.matches(answer.code))
-                    return fields + ("search_code" to answer.code)
-                }
+                is SearchAnswer.Submit -> return ChallengeSubmission(
+                    fields = challenge.fields + ("search_code" to answer.code),
+                    automatic = false
+                )
             }
         }
     }
@@ -130,24 +205,9 @@ internal class LinovelibSearchSession(
         return uri
     }
 
-    private fun parseVerification(header: String): Verification? {
-        val cookie = HttpCookie.parse(header).first()
-        if (cookie.value.isNullOrBlank()) return null
-        val age = cookie.maxAge
-        val now = nowMillis()
-        val expiresAt = when {
-            // Android 上过期的 Expires 也可能是负数，只有未指定期限才是会话 Cookie。
-            age == -1L && !EXPLICIT_EXPIRY.containsMatchIn(header) -> Long.MAX_VALUE
-            age <= 0 -> return null
-            age > (Long.MAX_VALUE - now) / 1_000 -> Long.MAX_VALUE
-            else -> now + age * 1_000
-        }
-        return Verification(cookie.value, expiresAt)
-    }
-
     private inner class PageCookies {
         private val temporary = mutableMapOf<String, String>()
-        var verification: Verification? = null
+        var verification: VerificationCookie? = null
             private set
 
         private fun cookies(): Map<String, String> {
@@ -169,7 +229,7 @@ internal class LinovelibSearchSession(
             response.raw.applyCookiesTo(temporary, exclude = COOKIE)
             for (header in response.raw.headers("Set-Cookie")) {
                 if (header.substringBefore('=').trim() != COOKIE) continue
-                verification = parseVerification(header)
+                verification = parseVerificationCookie(header, nowMillis())
                 // 已通过验证时跟随原站更新或撤销，新验证仍需等提交成功。
                 if (verified != null) verified = verification
             }
@@ -179,6 +239,6 @@ internal class LinovelibSearchSession(
 
     private companion object {
         const val COOKIE = "jieqiSearchVerified_article"
-        val EXPLICIT_EXPIRY = Regex("""(?i);\s*(?:max-age|expires)\s*=""")
+        const val AUTO_EVENT = "SEARCH_CAPTCHA_AUTO"
     }
 }

@@ -1,6 +1,7 @@
 package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.IOException
@@ -19,6 +20,8 @@ internal class LinovelibChapterLoader(
         host = host,
         diagnostics = diagnostics
     ),
+    private val isReaderVerificationCancelled: (Job?, ReaderChapterKey) -> Boolean = { _, _ -> false },
+    private val loadChapterPage: (suspend (String, Int, Job?, ReaderChapterKey?) -> LinovelibHttpResponse)? = null,
     interruptedNowMillis: () -> Long = { System.nanoTime() / 1_000_000 }
 ) {
     private enum class Recovery { AVAILABLE, RETRYING, USED }
@@ -72,11 +75,17 @@ internal class LinovelibChapterLoader(
         chapterId: String,
         bookId: String,
         onPageBlocks: ((List<ParsedContentBlock>) -> Unit)? = null,
+        requestOwner: Job? = null,
         finish: suspend (ParsedChapterContent) -> T
     ): T {
         currentCoroutineContext().ensureActive()
         val startedAt = System.nanoTime()
         val websiteChapterId = LinovelibChapterIds.forWebsite(chapterId)
+        val chapterKey = ReaderChapterKey(bookId, websiteChapterId)
+        if (isReaderVerificationCancelled(requestOwner, chapterKey)) {
+            diagnostics.info("READER_VERIFICATION", linkedMapOf("outcome" to "suppressed"))
+            throw ReaderVerificationCancelled(suppressed = true)
+        }
         // 首页地址同时包含书号和原站章号，新旧格式的章节编号共用进度。
         val firstUrl = LinovelibUrls.chapter(host, bookId, websiteChapterId)
         val saved = interrupted.take(firstUrl)
@@ -93,8 +102,8 @@ internal class LinovelibChapterLoader(
         }
         val ready = when (saved) {
             is PendingImages -> saved
-            is PendingPages -> readPages(firstUrl, bookId, websiteChapterId, saved, startedAt, onPageBlocks)
-            null -> readPages(firstUrl, bookId, websiteChapterId, null, startedAt, onPageBlocks)
+            is PendingPages -> readPages(firstUrl, bookId, websiteChapterId, chapterKey, requestOwner, saved, startedAt, onPageBlocks)
+            null -> readPages(firstUrl, bookId, websiteChapterId, chapterKey, requestOwner, null, startedAt, onPageBlocks)
         }
         try {
             currentCoroutineContext().ensureActive()
@@ -138,6 +147,8 @@ internal class LinovelibChapterLoader(
         firstUrl: String,
         bookId: String,
         websiteChapterId: String,
+        chapterKey: ReaderChapterKey,
+        requestOwner: Job?,
         saved: PendingPages?,
         startedAt: Long,
         onPageBlocks: ((List<ParsedContentBlock>) -> Unit)?
@@ -201,7 +212,12 @@ internal class LinovelibChapterLoader(
             }
             val response = try {
                 currentCoroutineContext().ensureActive()
-                loadPage(nextUrl.toString(), previousAttempts)
+                val loadWithOwner = loadChapterPage
+                if (loadWithOwner != null) {
+                    loadWithOwner(nextUrl.toString(), previousAttempts, requestOwner, chapterKey)
+                } else {
+                    loadPage(nextUrl.toString(), previousAttempts)
+                }
             } catch (error: Exception) {
                 handleInterruptedFetch(error, isScriptFetch = false)
             }

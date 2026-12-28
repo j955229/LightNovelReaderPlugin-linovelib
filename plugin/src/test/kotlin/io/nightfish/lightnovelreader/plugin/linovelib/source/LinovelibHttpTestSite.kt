@@ -36,13 +36,23 @@ internal class LinovelibHttpTestSite(handler: (HttpExchange) -> Unit) : Closeabl
     fun client(
         diagnostics: LinovelibDiagnostics = LinovelibDiagnostics { _, _, _, _ -> },
         prompt: LinovelibSearchPrompt? = null,
-        nowMillis: () -> Long = System::currentTimeMillis
+        nowMillis: () -> Long = System::currentTimeMillis,
+        captchaRecognizer: ((ByteArray) -> String?)? = null,
+        readerPrompt: LinovelibSearchPrompt? = null,
+        readerCaptchaRecognizer: ((ByteArray) -> String?)? = null
     ): LinovelibHttpClient {
         // Advance the existing coordinator's clock rather than waiting through retry delays.
         // Its timing, cooldown and fairness guarantees have their own behavioural tests.
         val clock = AtomicLong(1_000_000)
         return LinovelibHttpClient(
-            host = host, diagnostics = diagnostics, searchPrompt = prompt, searchNowMillis = nowMillis,
+            host = host,
+            diagnostics = diagnostics,
+            searchPrompt = prompt,
+            searchNowMillis = nowMillis,
+            searchCaptchaRecognizer = captchaRecognizer,
+            readerPrompt = readerPrompt,
+            readerCaptchaRecognizer = readerCaptchaRecognizer,
+            readerNowMillis = nowMillis,
             requestCoordinator = LinovelibRequestCoordinator(0) { clock.addAndGet(60_001) }
         )
     }

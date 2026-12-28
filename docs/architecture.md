@@ -18,8 +18,11 @@
 | [LinovelibChapterLoader](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibChapterLoader.kt) | 校验分页、补取残缺页、续取中断的章节 | 每个数据源独立保留最近 30 秒内最多 8 章的进度 |
 | [LinovelibParagraphOrderRules](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibParagraphOrderRules.kt) / [LinovelibParagraphOrder](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibParagraphOrder.kt) | 校验并同步原站 `JIEQI_READER_RULES` 段落排序参数，还原正文顺序；脚本残缺不缓存、不兼容规则内存缓存 60 秒，提示按活跃 Toast 与 `(owner, chapter)` 去重 | 源内内存缓存、在途请求合并与本地 `linovelib/paragraph-order-rules.tsv`（最多 8 条已支持规则） |
 | [LinovelibHttpClient](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibHttpClient.kt) | 网页、规则脚本和验证码图片请求、重试和可用性检查 | 一个数据源的 HTTP 会话 |
-| [LinovelibSearchSession](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchSession.kt) | 处理站点验证表单、搜索 Cookie 和同站跳转 | 一个数据源的搜索会话 |
-| [LinovelibSearchDialog](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchDialog.kt) | 展示原站图片，接收用户输入、换图或取消 | 插件监听当前阅读器窗口，卸载时注销 |
+| [LinovelibSearchSession](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchSession.kt) | 处理站点搜索验证表单、搜索 Cookie 和同站跳转 | 一个数据源的搜索会话 |
+| [LinovelibReaderSession](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibReaderSession.kt) | 处理章节阅读验证、`jieqiReaderVerified` 有效期、验证期间删除 Cookie 隔离、普通重定向中间跳验证 Cookie 续期/撤销传播，以及按 `Job.parent` 归属 `(requestOwner, chapterKey)` 的取消抑制与 `lifecycleGeneration` 卸载保护 | 一个数据源的阅读验证会话 |
+| [LinovelibCaptchaAuto](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibCaptchaAuto.kt) | 搜索与阅读共用的自动识别规则：单次尝试、严格校验、脱敏日志、自动提交被拒后的会话级停用 | 由各验证会话持有，不跨会话共享熔断状态 |
+| [LinovelibCaptchaImage](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibCaptchaImage.kt) / [LinovelibCaptchaRecognizer](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibCaptchaRecognizer.kt) | 原站验证码图片解码与纯 Kotlin 模板匹配 | 只依赖图片字节，不区分搜索或阅读来源 |
+| [LinovelibSearchDialog](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchDialog.kt) | 串行展示搜索或阅读验证图片，通过三态结果（`Answered` / `RebuildForConfigChange` / `PassiveDismiss`）在配置变更重建时保留输入草稿与光标选区，并在卸载回调中清理归属跟踪状态 | 插件监听当前阅读器窗口，卸载时注销 |
 | [LinovelibSearchProvider](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchProvider.kt) | 识别搜索输入，逐页输出列表摘要 | 单次搜索的分页状态 |
 | [LinovelibBookDetails](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibBookDetails.kt) | 详情获取、解析与接纳 | 复用一个源的 MetadataStore |
 | [LinovelibExplorePageProvider](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibExplorePageProvider.kt) | 三个栏目、展开页定义登记、创建页面实例 | 源内稳定页面定义，不持有页面会话 |
@@ -76,15 +79,15 @@ Map getter 的成本是 O(已登记定义数)，只创建轻量对象，不启�
 
 启动探活和推荐共享首页请求及解析结果。HTTP 层合并首页在途请求，至少有一个可展示的推荐栏目时才缓存结果，有效期为 5 分钟。显式离线重试跳过已有缓存，可以等待同 URL 的在途请求。
 
-关键词搜索直接请求原站。若返回搜索验证表单，插件用同一个搜索会话请求图片，在阅读器窗口等待用户手动输入。点击换图时重新请求原站图片。提交时保留原搜索地址和隐藏字段，按用户输入发送一次 POST。返回列表或详情时直接继续处理，返回新表单时提示重试。请求失败不自动重放验证码。图片、提交和跳转都限定在原站。
+关键词搜索直接请求原站。若返回搜索验证表单，插件用同一个搜索会话请求图片，按 [验证码自动识别规则](search-captcha-auto.md) 调用共享的识别模块尝试本地识别，必要时在阅读器窗口等待用户输入。点击换图时重新请求原站图片。提交时保留原搜索地址和隐藏字段，每次提交发送一次 POST。返回列表或详情时直接继续处理，返回新表单时提示重试。请求失败不自动重放验证码。图片、提交和跳转都限定在原站。
 
 同一数据源的搜索请求按页排队，避免并发弹出多份验证码。等待输入期间不持有普通 HTTP 请求的执行权。用户取消时结束本次搜索，保留已展示的书，不缓存部分结果。宿主取消协程时关闭弹窗并传播取消。
 
-[LinovelibSearchWindow](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchWindow.kt) 在主线程弱引用前台 Activity。切到后台后等恢复再弹窗，旋转屏幕导致窗口重建时沿用原图。刚启用插件且尚未收到生命周期通知时，Android 10 及以上可查找有焦点的阅读器窗口，换图时复用该窗口。找不到窗口时提示用户切到桌面再回来。停用插件会结束等待并关闭弹窗。
+[LinovelibSearchWindow](../plugin/src/main/kotlin/io/nightfish/lightnovelreader/plugin/linovelib/source/LinovelibSearchWindow.kt) 在主线程弱引用前台 Activity。切到后台后等恢复再弹窗，旋转屏幕或配置变更导致窗口重建时通过三态 `CaptchaDialogOutcome` 沿用原图并保留已输入的草稿文本与光标选区（不触发显式取消）。刚启用插件且尚未收到生命周期通知时，Android 10 及以上可查找有焦点的阅读器窗口，换图时复用该窗口。找不到窗口时提示用户切到桌面再回来。停用插件会结束等待、关闭弹窗，并通过 `onUnloadListener` 清理阅读验证取消归属与段落排序提示归属表。
 
 官方阅读器 1.2.4 按书源 ID 分别缓存首页和详情入口。停用再启用后，搜索和新发出的详情请求都由同 ID 的当前实例处理，原有首页“更多”、已缓存的详情和卷封面保留原来的数据。点击作者或标签时，旧入口有链接就直接打开，缺少链接时交给当前实例登记。展开页同时读取两边的书单。两边都没有链接时按关键词搜索，数字作者名也按文字处理。首次覆盖升级后建议重开阅读器。
 
-验证页本身也可能下发 `jieqiSearchVerified_article`。只有用户提交后拿到可识别的结果页或书籍跳转，才在内存里复用这枚 Cookie。每次请求前检查原站给出的有效期。原站重新下发时更新期限，未指定期限的 Cookie 随本次插件会话结束而失效。换词和翻页本身不续期。站点撤销或要求重验时立即丢弃旧值，取图和提交只用本轮收到的 Cookie。临时 Cookie 与普通页面及章节分开。验证码、图片和验证凭据均不写入文件。
+验证页本身也可能下发 `jieqiSearchVerified_article`。只有提交后拿到可识别的结果页或书籍跳转，才在内存里复用这枚 Cookie。每次请求前检查原站给出的有效期。原站重新下发时更新期限，未指定期限的 Cookie 随本次插件会话结束而失效。换词和翻页本身不续期。站点撤销或要求重验时立即丢弃旧值，取图和提交只用本轮收到的 Cookie。临时 Cookie 与普通页面及章节分开。验证码、图片和验证凭据均不写入文件。
 
 | 请求结果 | 当前操作 | 全源离线状态 |
 | --- | --- | --- |

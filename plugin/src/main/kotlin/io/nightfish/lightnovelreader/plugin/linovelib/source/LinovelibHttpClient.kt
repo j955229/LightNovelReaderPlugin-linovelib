@@ -2,6 +2,7 @@ package io.nightfish.lightnovelreader.plugin.linovelib.source
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,7 +58,8 @@ internal class LinovelibRawHttpResponse(
     val headers: List<Pair<String, String>>,
     val cookies: Map<String, String>,
     private val bodyBytes: ByteArray,
-    private val cookieUpdates: Map<String, String?> = cookies
+    private val cookieUpdates: Map<String, String?> = cookies,
+    val readerVerificationSetCookies: List<String> = emptyList()
 ) {
     fun header(name: String): String? =
         headers.firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
@@ -71,9 +73,10 @@ internal class LinovelibRawHttpResponse(
 
     fun applyCookiesTo(
         target: MutableMap<String, String>,
-        exclude: String? = null
+        exclude: String? = null,
+        removed: MutableSet<String>? = null
     ) {
-        applyCookieUpdates(target, cookieUpdates, exclude)
+        applyCookieUpdates(target, cookieUpdates, exclude, removed)
     }
 
     fun withUrl(newUrl: URL): LinovelibRawHttpResponse = LinovelibRawHttpResponse(
@@ -84,7 +87,8 @@ internal class LinovelibRawHttpResponse(
         headers = headers,
         cookies = cookies,
         bodyBytes = bodyBytes,
-        cookieUpdates = cookieUpdates
+        cookieUpdates = cookieUpdates,
+        readerVerificationSetCookies = readerVerificationSetCookies
     )
 
     override fun toString(): String =
@@ -116,6 +120,10 @@ internal class LinovelibHttpClient(
     private val requestCoordinator: LinovelibRequestCoordinator = LinovelibRequestCoordinator(),
     searchPrompt: LinovelibSearchPrompt? = null,
     searchNowMillis: () -> Long = System::currentTimeMillis,
+    searchCaptchaRecognizer: ((ByteArray) -> String?)? = null,
+    readerPrompt: LinovelibSearchPrompt? = null,
+    readerCaptchaRecognizer: ((ByteArray) -> String?)? = null,
+    readerNowMillis: () -> Long = searchNowMillis,
     private val requestTimeoutMillis: Long = DEFAULT_REQUEST_TIMEOUT_MILLIS
 ) {
     init {
@@ -188,23 +196,73 @@ internal class LinovelibHttpClient(
         availabilityCheck = availabilityCheck
     ).html
 
-    suspend fun loadChapterPage(url: String, previousAttempts: Int = 0): LinovelibHttpResponse = executeRequest(
-        url = url,
-        userAgent = LINOVELIB_CONTENT_USER_AGENT,
-        referrer = "${host}/",
-        cookies = mapOf("night" to "0"),
-        cacheControl = true,
-        previousAttempts = previousAttempts
+    private val readerSession: LinovelibReaderSession = LinovelibReaderSession(
+        host = host,
+        prompt = readerPrompt,
+        nowMillis = readerNowMillis,
+        captchaRecognizer = readerCaptchaRecognizer,
+        diagnostics = diagnostics,
+        fetchChapter = { url, previousAttempts ->
+            executeRequest(
+                url = url,
+                userAgent = LINOVELIB_CONTENT_USER_AGENT,
+                referrer = "${host}/",
+                cookies = mapOf("night" to "0"),
+                extraCookies = ::activeReaderCookies,
+                cacheControl = true,
+                previousAttempts = previousAttempts
+            )
+        },
+        sendVerification = { verification ->
+            executeRequest(
+                url = verification.url,
+                userAgent = LINOVELIB_CONTENT_USER_AGENT,
+                referrer = verification.referrer,
+                cacheControl = true,
+                verification = verification
+            )
+        }
     )
+
+    private fun activeReaderCookies(): Map<String, String> = readerSession.activeCookie()
+
+    internal fun isReaderVerificationCancelled(owner: Job?, chapter: ReaderChapterKey?): Boolean =
+        readerSession.isCancelledFor(owner, chapter)
+
+    internal fun clearCancelledReaderOwners() {
+        readerSession.clearCancelledOwners()
+    }
+
+    internal fun cancelledReaderOwnerCount(): Int = readerSession.cancelledOwnerCount()
+
+    internal fun hasCancelledReaderOwner(owner: Job): Boolean = readerSession.hasCancelledOwner(owner)
+
+    suspend fun loadChapterPage(url: String, previousAttempts: Int = 0): LinovelibHttpResponse =
+        readerSession.load(url, previousAttempts)
+
+    suspend fun loadChapterPage(
+        url: String,
+        previousAttempts: Int = 0,
+        requestOwner: Job?,
+        chapter: ReaderChapterKey?
+    ): LinovelibHttpResponse =
+        readerSession.load(url, previousAttempts, requestOwner, chapter)
 
     suspend fun loadScript(url: String, referrer: String = "$host/"): String = executeRequest(
         url = url,
         userAgent = LINOVELIB_CONTENT_USER_AGENT,
         referrer = referrer,
-        cookies = mapOf("night" to "0")
+        cookies = mapOf("night" to "0"),
+        extraCookies = ::activeReaderCookies
     ).html
 
-    private val searchSession = LinovelibSearchSession(host, searchPrompt, searchNowMillis) { search ->
+    private val searchSession = LinovelibSearchSession(
+        host = host,
+        prompt = searchPrompt,
+        nowMillis = searchNowMillis,
+        captchaRecognizer = searchCaptchaRecognizer,
+        diagnostics = diagnostics
+    ) { search ->
         executeRequest(
             url = search.url,
             userAgent = LINOVELIB_CONTENT_USER_AGENT,
@@ -357,8 +415,11 @@ internal class LinovelibHttpClient(
                 val baseSessionCookies = synchronized(stateLock) { sessionCookies.toMap() }
                 val requestCookies = when (verification?.kind) {
                     VerificationRequestKind.SEARCH -> verification.cookies()
-                    VerificationRequestKind.READER ->
-                        baseSessionCookies.filterKeys { it != READER_VERIFICATION_COOKIE } + verification.cookies()
+                    VerificationRequestKind.READER -> {
+                        val excluded = verification.removedCookies()
+                        baseSessionCookies.filterKeys { it != READER_VERIFICATION_COOKIE && it !in excluded } +
+                            verification.cookies()
+                    }
                     null -> baseSessionCookies + cookies + extraCookies?.invoke().orEmpty()
                 }
                 val attemptResponse = withContext(Dispatchers.IO) {
@@ -435,6 +496,7 @@ internal class LinovelibHttpClient(
         val method = if (postBody != null) LinovelibHttpMethod.POST else LinovelibHttpMethod.GET
         val currentCookies = LinkedHashMap<String, String>(initialCookies)
         val cookieUpdates = LinkedHashMap<String, String?>()
+        val readerVerificationSetCookies = mutableListOf<String>()
         val visitedUrls = mutableSetOf(canonicalRedirectKey(initialUri))
         val attemptStartedNanos = System.nanoTime()
         val budgetNanos = TimeUnit.MILLISECONDS.toNanos(requestTimeoutMillis)
@@ -551,6 +613,11 @@ internal class LinovelibHttpClient(
                     .filter { it.first.equals("Set-Cookie", ignoreCase = true) }
                     .map { it.second }
                 val hopCookieUpdates = parseSetCookies(setCookieHeaders, System.currentTimeMillis())
+                val hopReaderVerificationSetCookies = if (followRedirects) {
+                    setCookieHeaders.filter { it.substringBefore('=').trim() == READER_VERIFICATION_COOKIE }
+                } else {
+                    emptyList()
+                }
 
                 val redirectTarget = if (followRedirects && status in REDIRECT_STATUS_CODES) {
                     val rawLocation = responseHeaders.firstOrNull {
@@ -572,7 +639,8 @@ internal class LinovelibHttpClient(
                 if (redirectTarget != null) {
                     HopOutcome.Redirected(
                         targetUri = redirectTarget,
-                        hopCookieUpdates = hopCookieUpdates
+                        hopCookieUpdates = hopCookieUpdates,
+                        hopReaderVerificationSetCookies = hopReaderVerificationSetCookies
                     )
                 } else {
                     // Phase C: Read and decompress body within the remaining total attempt budget.
@@ -587,6 +655,7 @@ internal class LinovelibHttpClient(
                                 contentType = head.contentType,
                                 headers = responseHeaders,
                                 hopCookieUpdates = hopCookieUpdates,
+                                hopReaderVerificationSetCookies = hopReaderVerificationSetCookies,
                                 bodyBytes = ByteArray(0),
                                 cooldownMillis = cooldown,
                                 bodyComplete = false
@@ -633,6 +702,7 @@ internal class LinovelibHttpClient(
                                     contentType = head.contentType,
                                     headers = responseHeaders,
                                     hopCookieUpdates = hopCookieUpdates,
+                                    hopReaderVerificationSetCookies = hopReaderVerificationSetCookies,
                                     bodyBytes = ByteArray(0),
                                     cooldownMillis = cooldown,
                                     bodyComplete = false
@@ -645,6 +715,7 @@ internal class LinovelibHttpClient(
                                     contentType = head.contentType,
                                     headers = responseHeaders,
                                     hopCookieUpdates = hopCookieUpdates,
+                                    hopReaderVerificationSetCookies = hopReaderVerificationSetCookies,
                                     bodyBytes = errorBodyResult.first,
                                     cooldownMillis = cooldown,
                                     bodyComplete = errorBodyResult.second
@@ -692,6 +763,7 @@ internal class LinovelibHttpClient(
                             contentType = head.contentType,
                             headers = responseHeaders,
                             hopCookieUpdates = hopCookieUpdates,
+                            hopReaderVerificationSetCookies = hopReaderVerificationSetCookies,
                             bodyBytes = bodyBytes,
                             cooldownMillis = cooldown,
                             bodyComplete = true
@@ -722,11 +794,13 @@ internal class LinovelibHttpClient(
                     }
                     applyCookieUpdates(currentCookies, outcome.hopCookieUpdates)
                     cookieUpdates.putAll(outcome.hopCookieUpdates)
+                    readerVerificationSetCookies += outcome.hopReaderVerificationSetCookies
                     currentUri = outcome.targetUri
                 }
                 is HopOutcome.Completed -> {
                     if (outcome.bodyComplete) {
                         cookieUpdates.putAll(outcome.hopCookieUpdates)
+                        readerVerificationSetCookies += outcome.hopReaderVerificationSetCookies
                     }
                     val finalCookies = buildActiveCookieMap(outcome.hopCookieUpdates)
                     val raw = LinovelibRawHttpResponse(
@@ -737,7 +811,12 @@ internal class LinovelibHttpClient(
                         headers = outcome.headers,
                         cookies = finalCookies,
                         bodyBytes = outcome.bodyBytes,
-                        cookieUpdates = outcome.hopCookieUpdates
+                        cookieUpdates = outcome.hopCookieUpdates,
+                        readerVerificationSetCookies = if (outcome.bodyComplete) {
+                            readerVerificationSetCookies.toList()
+                        } else {
+                            emptyList()
+                        }
                     )
                     val cooldownExceeded = !diagnostics.isSuccessfulHttpStatus(outcome.statusCode) &&
                         outcome.cooldownMillis != null &&
@@ -810,7 +889,8 @@ internal class LinovelibHttpClient(
     private sealed interface HopOutcome {
         data class Redirected(
             val targetUri: URI,
-            val hopCookieUpdates: Map<String, String?>
+            val hopCookieUpdates: Map<String, String?>,
+            val hopReaderVerificationSetCookies: List<String>
         ) : HopOutcome
 
         class Completed(
@@ -820,6 +900,7 @@ internal class LinovelibHttpClient(
             val contentType: String?,
             val headers: List<Pair<String, String>>,
             val hopCookieUpdates: Map<String, String?>,
+            val hopReaderVerificationSetCookies: List<String>,
             val bodyBytes: ByteArray,
             val cooldownMillis: Long?,
             val bodyComplete: Boolean
@@ -1100,14 +1181,17 @@ private fun isCookieDateExpired(rawDate: String, nowMillis: Long): Boolean {
 private fun applyCookieUpdates(
     target: MutableMap<String, String>,
     updates: Map<String, String?>,
-    exclude: String? = null
+    exclude: String? = null,
+    removed: MutableSet<String>? = null
 ) {
     for ((name, value) in updates) {
         if (exclude != null && name == exclude) continue
         if (value == null) {
             target.remove(name)
+            removed?.add(name)
         } else {
             target[name] = value
+            removed?.remove(name)
         }
     }
 }
